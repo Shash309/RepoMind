@@ -1,6 +1,13 @@
 # RepoMind — AI-Powered Codebase Intelligence
 
-RepoMind is a sophisticated, production-ready codebase analysis platform. By combining repository cloning, semantic indexing, and a hybrid local-cloud AI architecture, RepoMind allows developers to interact with and understand complex repositories efficiently.
+RepoMind is a sophisticated, production-ready codebase analysis and intelligence platform. It enables developers to chat with, visualize, and autonomously refactor complex codebases. By integrating repository cloning, semantic search indexing, and a hybrid local-cloud AI architecture, RepoMind makes code exploration and maintenance frictionless.
+
+### What it does:
+- **💬 Interactive Code Q&A**: Ask complex questions about dependencies, design patterns, or implementations, with context-aware answers grounded in your codebase.
+- **📊 Architectural Visualization**: Explore your project visually using interactive dependency graphs, health gauges, and risk radar cards that highlight repository complexity and structural hotspots.
+- **🤖 Automated Refactoring (Act Mode)**: Let the AI plan, locate, and execute precise code modifications directly across files with built-in token-safety guards and caching.
+- **☁️ Hybrid Inference Engine**: Leverage lightning-fast cloud inference (via Groq) with automatic local fallback (via Ollama) to keep your development pipeline online and secure.
+
 
 ---
 
@@ -90,6 +97,27 @@ docker-compose up --build
    - `COHERE_API_KEY`
    - `PORT` (usually 3001 or provided by the host)
 3. Ensure the deployment environment provides a persistent disk volume for `/app/data` (SQLite database) and `/app/.repos` (cloned repos) if you want caching across restarts.
+
+---
+
+## 🤖 Act Mode (AI Code Modifications)
+
+RepoMind includes an automated code modification engine called **Act Mode**. Act Mode operates in distinct stages (**LOCATE** and **EXECUTE**) to target, analyze, and apply changes directly to codebase files. To remain production-resilient and prevent token exhaustion, the engine implements the following context and caching protections:
+
+### ⚡ Caching & Error Recovery
+- **Request Caching**: LLM responses are cached using a fingerprint of the prompts with a 5-minute TTL to reduce API latency and cost.
+- **Error Eviction**: If an LLM call fails, yields a trivial/malformed response, or returns an error message, the cache key is immediately evicted to prevent caching stale errors.
+- **Force Refresh**: When a user clicks **Retry** in the UI, a `forceRefresh` flag is passed to the backend, clearing any existing cache entries for that request and forcing a fresh LLM call.
+
+### 🔍 LOCATE Stage Token Optimization
+- **Compact Signature Maps**: Instead of sending full file contents, the LOCATE stage parses affected files into lightweight code signatures (e.g., listing name-only function/const exports and source-only import statements).
+- **Token Cap & Ceiling**: Establishes a total cap of **3,000 tokens** (~12,000 characters) across all files combined for signature mapping.
+- **File Limit**: Caps signatures at a maximum of **10 definitions per file**, stopping once the budget is exhausted.
+
+### 🛡️ File-Load Guards & Exclusions
+- **Size Caps**: Files containing more than **15,000 characters** (~3,750 tokens) are automatically skipped from direct LLM injection.
+- **Extension Filtering**: Files with extensions that do not contain typical source code (e.g., `.json`, `.csv`, `.lock`, `.log`, and binary asset/media extensions like `.png`, `.svg`, `.zip`, `.pdf`) are excluded.
+- **Path Filtering**: Paths containing non-source directories or lockfiles (e.g., `/data/`, `/dist/`, `/build/`, `package-lock.json`) are bypassed during traversal.
 
 ---
 

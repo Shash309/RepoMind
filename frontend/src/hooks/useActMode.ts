@@ -74,9 +74,18 @@ export function useActMode() {
   const [rollbackId, setRollbackId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [fileProgress, setFileProgress] = useState<Record<string, 'waiting' | 'executing' | 'done' | 'skipped'>>({});
+  const [tokenUsage, setTokenUsage] = useState<{
+    locate: number;
+    plan: number;
+    total: number;
+  } | null>(null);
 
   // Step 1: Request plan
-  const startPlanning = async (request: string, repoUrl: string) => {
+  const startPlanning = async (
+    request: string,
+    repoUrl: string,
+    options: { forceRefresh?: boolean } = {}
+  ) => {
     setUserRequest(request);
     setStatus('planning');
     setError(null);
@@ -88,15 +97,31 @@ export function useActMode() {
       const res = await fetch('/api/act/plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userRequest: request, repoId: repoUrl }),
+        body: JSON.stringify({
+          userRequest: request,
+          repoId: repoUrl,
+          forceRefresh: options.forceRefresh || false,
+        }),
       });
 
       if (!res.ok) {
-        throw new Error(await res.text());
+        const text = await res.text();
+        let parsedErr;
+        try {
+          parsedErr = JSON.parse(text);
+        } catch {
+          // ignore
+        }
+        if (parsedErr && (parsedErr.title || parsedErr.message)) {
+          throw new Error(text);
+        }
+        throw new Error(parsedErr?.error || text || 'Failed to generate plan');
       }
 
       const data = await res.json();
-      setPlan(data);
+      const { _tokenUsage, ...planData } = data;
+      if (_tokenUsage) setTokenUsage(_tokenUsage);
+      setPlan(planData);
       setStatus('plan_ready');
     } catch (err: any) {
       setError(err.message || 'Failed to generate plan');
@@ -150,8 +175,17 @@ export function useActMode() {
         });
 
         if (!res.ok) {
-          const errData = await res.json().catch(() => ({ error: 'Generation failed' }));
-          throw new Error(errData.error || 'Generation failed');
+          const text = await res.text();
+          let parsedErr;
+          try {
+            parsedErr = JSON.parse(text);
+          } catch {
+            // ignore
+          }
+          if (parsedErr && (parsedErr.title || parsedErr.message)) {
+            throw new Error(text);
+          }
+          throw new Error(parsedErr?.error || text || 'Generation failed');
         }
 
         const data = await res.json();
@@ -258,6 +292,7 @@ export function useActMode() {
     setRollbackId(null);
     setError(null);
     setFileProgress({});
+    setTokenUsage(null);
   };
 
   const editPlan = (updatedPlan: ChangePlan) => {
@@ -274,6 +309,7 @@ export function useActMode() {
     rollbackId,
     error,
     fileProgress,
+    tokenUsage,
     startPlanning,
     generateCode,
     executePlan,

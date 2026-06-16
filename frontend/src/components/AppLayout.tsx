@@ -1,12 +1,14 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { GitBranch, FileText, ChevronLeft, ChevronRight, RefreshCw, Sparkles } from 'lucide-react';
+import { GitBranch, FileText, ChevronLeft, ChevronRight, RefreshCw, Sparkles, BarChart2 } from 'lucide-react';
 import FileTree from './FileTree';
 import FileViewer from './FileViewer';
-import ChatInterface from './ChatInterface';
+import ChatInterface, { ChatInterfaceHandle } from './ChatInterface';
 import ReadmeGenerator from './ReadmeGenerator';
+import RepoPulse from './RepoPulse';
+import { useRepoPulse } from '../hooks/useRepoPulse';
 import { FileNode } from '../types';
 
 interface AppLayoutProps {
@@ -15,22 +17,35 @@ interface AppLayoutProps {
   onReset: () => void;
 }
 
-type CenterView = 'viewer' | 'readme';
+type CenterView = 'viewer' | 'readme' | 'pulse';
 
-const TOPBAR_HEIGHT = 52; // px — must match the actual rendered height below
+const TOPBAR_HEIGHT = 52;
 
 export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps) {
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [centerView, setCenterView] = useState<CenterView>('viewer');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const chatRef = useRef<ChatInterfaceHandle>(null);
+  const pulse = useRepoPulse();
 
   const repoName = repoUrl.split('/').slice(-2).join('/');
 
+  const handlePulseClick = () => {
+    setCenterView('pulse');
+    if (pulse.status === 'idle') {
+      pulse.startAnalysis(repoUrl);
+    }
+  };
+
+  const handleSendToChat = (message: string) => {
+    // Switch away from pulse so the chat is visible, then inject the message
+    setCenterView('viewer');
+    setTimeout(() => {
+      chatRef.current?.sendMessage(message);
+    }, 150);
+  };
+
   return (
-    /**
-     * Root: fill viewport exactly, no overflow.
-     * flex-col so topbar sits above the panel row.
-     */
     <div
       style={{
         display: 'flex',
@@ -98,10 +113,14 @@ export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps
           {([
             { key: 'viewer' as CenterView, icon: FileText, label: 'File Viewer' },
             { key: 'readme' as CenterView, icon: Sparkles, label: 'Docs Generator' },
+            { key: 'pulse' as CenterView, icon: BarChart2, label: 'Repo Pulse' },
           ]).map(({ key, icon: Icon, label }) => (
             <button
               key={key}
-              onClick={() => setCenterView(key)}
+              onClick={() => {
+                if (key === 'pulse') { handlePulseClick(); }
+                else setCenterView(key);
+              }}
               style={{
                 display: 'flex', alignItems: 'center', gap: 6,
                 padding: '5px 12px', borderRadius: 8, fontSize: 12, fontWeight: 500,
@@ -114,6 +133,14 @@ export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps
             >
               <Icon style={{ width: 13, height: 13 }} />
               {label}
+              {/* Live indicator dot while pulse is running */}
+              {key === 'pulse' && pulse.isAnalyzing && (
+                <motion.span
+                  animate={{ scale: [1, 1.4, 1], opacity: [1, 0.5, 1] }}
+                  transition={{ duration: 1.4, repeat: Infinity }}
+                  style={{ width: 5, height: 5, borderRadius: '50%', background: '#22c55e', marginLeft: 2 }}
+                />
+              )}
             </button>
           ))}
         </div>
@@ -139,25 +166,17 @@ export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps
       </div>
 
       {/* ── PANEL ROW ──────────────────────────────────────────────────── */}
-      {/*
-        Key rules:
-        - flex: 1 so it fills all remaining height below the topbar
-        - flexDirection: row for 3-column layout
-        - overflow: hidden on the row (each column scrolls internally)
-        - NO width/height on children that could fight the flex sizing
-      */}
       <div
         style={{
           flex: 1,
           display: 'flex',
           flexDirection: 'row',
           overflow: 'hidden',
-          minHeight: 0, // critical: lets flex children shrink past their content height
+          minHeight: 0,
         }}
       >
         {/* ── LEFT: File Explorer ───────────────────────────────────────── */}
         {sidebarCollapsed ? (
-          /* Collapsed stub */
           <div
             style={{
               width: 36, flexShrink: 0,
@@ -182,7 +201,7 @@ export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps
               width: '22%',
               minWidth: 200,
               maxWidth: 320,
-              flexShrink: 0,       // ← never let flex crush the sidebar
+              flexShrink: 0,
               display: 'flex',
               flexDirection: 'column',
               height: '100%',
@@ -227,11 +246,11 @@ export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps
           </div>
         )}
 
-        {/* ── CENTER: File Viewer / README ─────────────────────────────── */}
+        {/* ── CENTER: File Viewer / README / Pulse ──────────────────────── */}
         <div
           style={{
-            flex: 1,             // takes all remaining space
-            minWidth: 0,         // ← critical flex bug fix
+            flex: 1,
+            minWidth: 0,
             display: 'flex',
             flexDirection: 'column',
             height: '100%',
@@ -251,7 +270,7 @@ export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps
               >
                 <FileViewer filePath={selectedFile} repoUrl={repoUrl} />
               </motion.div>
-            ) : (
+            ) : centerView === 'readme' ? (
               <motion.div
                 key="readme"
                 initial={{ opacity: 0 }}
@@ -261,6 +280,30 @@ export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps
                 style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}
               >
                 <ReadmeGenerator onClose={() => setCenterView('viewer')} />
+              </motion.div>
+            ) : (
+              <motion.div
+                key="pulse"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.15 }}
+                style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}
+              >
+                <RepoPulse
+                  status={pulse.status === 'idle' ? 'analyzing' : pulse.status}
+                  currentStage={pulse.currentStage}
+                  steps={pulse.steps}
+                  result={pulse.result}
+                  error={pulse.error}
+                  analyzedAt={pulse.analyzedAt}
+                  repoUrl={repoUrl}
+                  onReanalyze={() => {
+                    pulse.reset();
+                    setTimeout(() => pulse.startAnalysis(repoUrl), 50);
+                  }}
+                  onSendToChat={handleSendToChat}
+                />
               </motion.div>
             )}
           </AnimatePresence>
@@ -275,7 +318,7 @@ export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps
             width: '30%',
             minWidth: 300,
             maxWidth: 480,
-            flexShrink: 0,       // ← never let flex crush the chat panel
+            flexShrink: 0,
             display: 'flex',
             flexDirection: 'column',
             height: '100%',
@@ -283,7 +326,7 @@ export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps
             borderLeft: '1px solid rgba(255,255,255,0.04)',
           }}
         >
-          <ChatInterface activeFile={selectedFile} repoUrl={repoUrl} />
+          <ChatInterface ref={chatRef} activeFile={selectedFile} repoUrl={repoUrl} />
         </div>
       </div>
     </div>

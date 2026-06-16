@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, forwardRef, useImperativeHandle } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Send, Copy, Check, GitBranch, AlertTriangle, Loader2, Target } from 'lucide-react';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
@@ -125,7 +125,14 @@ interface ChatInterfaceProps {
   onOpenFile?: (filePath: string) => void;
 }
 
-export default function ChatInterface({ activeFile, repoUrl, onOpenFile }: ChatInterfaceProps) {
+export interface ChatInterfaceHandle {
+  sendMessage: (text: string) => void;
+}
+
+const ChatInterface = forwardRef<ChatInterfaceHandle, ChatInterfaceProps>(function ChatInterface(
+  { activeFile, repoUrl, onOpenFile }: ChatInterfaceProps,
+  ref
+) {
   const actMode = useActMode();
   const riskRadar = useRiskRadar();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -151,6 +158,11 @@ export default function ChatInterface({ activeFile, repoUrl, onOpenFile }: ChatI
       textareaRef.current.style.height = Math.min(textareaRef.current.scrollHeight, 120) + 'px';
     }
   }, [input]);
+
+  // Expose sendMessage imperatively so AppLayout can call it from Pulse Fix buttons
+  useImperativeHandle(ref, () => ({
+    sendMessage: (text: string) => sendMessage(text),
+  }));
 
   const sendMessage = async (text: string, skipClassify = false) => {
     if (!text.trim() || isLoading) return;
@@ -402,8 +414,11 @@ export default function ChatInterface({ activeFile, repoUrl, onOpenFile }: ChatI
                 <GitBranch className="w-3.5 h-3.5 text-violet-400" />
               </div>
               <div className="w-full max-w-[85%] rounded-2xl px-4 py-3 rounded-tl-sm bg-[#11111c]/80 border border-white/5 backdrop-blur-md flex items-center gap-3">
-                <Loader2 className="w-4 h-4 text-violet-400 animate-spin" />
-                <span className="text-xs font-semibold text-violet-300">Analyzing codebase...</span>
+                <Loader2 className="w-4 h-4 text-violet-400 animate-spin flex-shrink-0" />
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-xs font-semibold text-violet-300">Analyzing codebase...</span>
+                  <span className="text-[10px] text-gray-600 font-mono">Building signature map · minimal tokens</span>
+                </div>
               </div>
             </motion.div>
           )}
@@ -456,6 +471,19 @@ export default function ChatInterface({ activeFile, repoUrl, onOpenFile }: ChatI
                 onCancel={() => actMode.cancel()}
                 onEditPlan={(upPlan) => actMode.editPlan(upPlan)}
               />
+              {actMode.tokenUsage && (
+                <div className="mt-1.5 flex items-center justify-end gap-1.5 px-1">
+                  <span className="text-[10px] font-mono" style={{ color: 'rgba(255,255,255,0.2)' }}>
+                    ⚡ ~{actMode.tokenUsage.locate.toLocaleString()} locate
+                    {' · '}
+                    ~{actMode.tokenUsage.plan.toLocaleString()} plan
+                    {' · '}
+                    <span style={{ color: 'rgba(167,139,250,0.5)' }}>
+                      {actMode.tokenUsage.total.toLocaleString()} tokens total
+                    </span>
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
@@ -471,8 +499,11 @@ export default function ChatInterface({ activeFile, repoUrl, onOpenFile }: ChatI
                 <GitBranch className="w-3.5 h-3.5 text-violet-400" />
               </div>
               <div className="w-full max-w-[85%] rounded-2xl px-4 py-3 rounded-tl-sm bg-[#11111c]/80 border border-white/5 backdrop-blur-md flex items-center gap-3">
-                <Loader2 className="w-4 h-4 text-violet-400 animate-spin" />
-                <span className="text-xs font-semibold text-violet-300">Generating changes...</span>
+                <Loader2 className="w-4 h-4 text-violet-400 animate-spin flex-shrink-0" />
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-xs font-semibold text-violet-300">Generating changes...</span>
+                  <span className="text-[10px] text-gray-600 font-mono">Function-level context · low token usage</span>
+                </div>
               </div>
             </motion.div>
           )}
@@ -549,48 +580,83 @@ export default function ChatInterface({ activeFile, repoUrl, onOpenFile }: ChatI
             </motion.div>
           )}
 
-          {actMode.status === 'error' && (
-            <motion.div
-              initial={{ opacity: 0, y: 16 }}
-              animate={{ opacity: 1, y: 0 }}
-              className="flex items-start gap-3 w-full"
-            >
-              <div className="flex-shrink-0 w-7 h-7 rounded-lg flex items-center justify-center mt-0.5"
-                style={{ background: 'rgba(239, 68, 68, 0.2)', border: '1px solid rgba(239, 68, 68, 0.3)' }}
+          {actMode.status === 'error' && (() => {
+            let errorTitle = 'Error';
+            let errorMessage = actMode.error || 'An unexpected error occurred.';
+            let errorActions: string[] = [];
+
+            try {
+              if (actMode.error && actMode.error.startsWith('{')) {
+                const parsed = JSON.parse(actMode.error);
+                if (parsed.title) errorTitle = parsed.title;
+                if (parsed.message) errorMessage = parsed.message;
+                else if (parsed.error) errorMessage = parsed.error;
+                if (parsed.actions) errorActions = parsed.actions;
+              }
+            } catch (e) {
+              // Not JSON
+            }
+
+            return (
+              <motion.div
+                initial={{ opacity: 0, y: 16 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="flex items-start gap-3 w-full"
               >
-                <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
-              </div>
-              <div className="w-full max-w-[85%] rounded-2xl p-4 rounded-tl-sm bg-red-500/10 border border-red-500/20 backdrop-blur-md flex flex-col gap-2.5">
-                <p className="text-xs text-red-400 font-bold tracking-wider uppercase">Error</p>
-                <p className="text-xs text-red-200 leading-normal">
-                  {actMode.error || 'An unexpected error occurred.'}
-                </p>
-                <div className="flex items-center gap-2 mt-1">
-                  <button
-                    onClick={() => actMode.cancel()}
-                    className="py-1 px-3 rounded-lg text-xs font-semibold border border-white/10 text-gray-300 hover:text-white hover:bg-white/5 transition-all"
-                  >
-                    Dismiss
-                  </button>
-                  <button
-                    onClick={() => {
-                      if (actMode.rollbackId) {
-                        actMode.rollbackChanges();
-                      } else if (actMode.plan) {
-                        actMode.executePlan(repoUrl);
-                      } else {
-                        actMode.startPlanning(actMode.userRequest, repoUrl);
-                      }
-                    }}
-                    className="py-1 px-3 rounded-lg text-xs font-semibold text-white transition-all"
-                    style={{ background: 'linear-gradient(135deg, #7c3aed, #06b6d4)' }}
-                  >
-                    Retry
-                  </button>
+                <div className="flex-shrink-0 w-7 h-7 rounded-lg flex items-center justify-center mt-0.5"
+                  style={{ background: 'rgba(239, 68, 68, 0.2)', border: '1px solid rgba(239, 68, 68, 0.3)' }}
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
                 </div>
-              </div>
-            </motion.div>
-          )}
+                <div className="w-full max-w-[85%] rounded-2xl p-4 rounded-tl-sm bg-red-500/10 border border-red-500/20 backdrop-blur-md flex flex-col gap-2.5">
+                  <p className="text-xs text-red-400 font-bold tracking-wider uppercase">{errorTitle}</p>
+                  <p className="text-xs text-red-200 leading-normal whitespace-pre-line">
+                    {errorMessage}
+                  </p>
+                  {errorActions.length > 0 && (
+                    <div className="flex flex-col gap-1.5 mt-1 bg-black/20 p-2.5 rounded-lg border border-white/5">
+                      <p className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider">Suggested Actions:</p>
+                      {errorActions.map((action, i) => (
+                        <div key={i} className="text-xs text-violet-300 font-mono flex items-center gap-1.5">
+                          <span className="w-1.5 h-1.5 rounded-full bg-violet-400" />
+                          {action}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2 mt-1">
+                    <button
+                      onClick={() => actMode.cancel()}
+                      className="py-1 px-3 rounded-lg text-xs font-semibold border border-white/10 text-gray-300 hover:text-white hover:bg-white/5 transition-all"
+                    >
+                      Dismiss
+                    </button>
+                    <button
+                      onClick={() => {
+                        if (actMode.rollbackId) {
+                          actMode.rollbackChanges();
+                        } else if (actMode.plan) {
+                          if (actMode.diffs && actMode.diffs.length > 0) {
+                            actMode.executePlan(repoUrl);
+                          } else {
+                            actMode.generateCode(repoUrl);
+                          }
+                        } else {
+                          // forceRefresh: true busts the LLM cache so a failed
+                          // response is never returned again on retry.
+                          actMode.startPlanning(actMode.userRequest, repoUrl, { forceRefresh: true });
+                        }
+                      }}
+                      className="py-1 px-3 rounded-lg text-xs font-semibold text-white transition-all"
+                      style={{ background: 'linear-gradient(135deg, #7c3aed, #06b6d4)' }}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                </div>
+              </motion.div>
+            );
+          })()}
           {/* ── Risk Radar: Analyzing loader ────────────────────────────── */}
           {riskRadar.isActive && riskRadar.status !== 'complete' && riskRadar.status !== 'error' && (
             <motion.div
@@ -754,4 +820,6 @@ export default function ChatInterface({ activeFile, repoUrl, onOpenFile }: ChatI
       </div>
     </div>
   );
-}
+});
+
+export default ChatInterface;

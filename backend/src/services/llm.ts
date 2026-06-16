@@ -1,33 +1,38 @@
 import OpenAI from 'openai';
 import Groq from 'groq-sdk';
 import { Response } from 'express';
-import { Mistral } from '@mistralai/mistralai';
 
 const ollama = new OpenAI({
   baseURL: 'http://localhost:11434/v1',
   apiKey: 'ollama', // No key needed for local Ollama
 });
 
-const mistral = new Mistral({
-  apiKey: process.env.MISTRAL_API_KEY || ''
+const mistralClient = new OpenAI({
+  baseURL: 'https://api.mistral.ai/v1',
+  apiKey: process.env.MISTRAL_API_KEY || '',
 });
 
 // ─── Mistral startup check ────────────────────────────────────────────────────
 console.log('MISTRAL_API_KEY:', process.env.MISTRAL_API_KEY ? '✅ loaded' : '❌ MISSING');
+if (process.env.MISTRAL_API_KEY) {
+  console.log('Mistral configured with baseURL:', mistralClient.baseURL);
+}
 
 const testMistral = async () => {
   try {
-    await mistral.chat.complete({
+    await mistralClient.chat.completions.create({
       model: 'mistral-small-latest',
       messages: [{ role: 'user', content: 'ping' }],
-      maxTokens: 5,
+      max_tokens: 5,
     });
     console.log('✅ Mistral API connection verified');
   } catch (err: any) {
     console.error('❌ Mistral API test failed:', err.message);
   }
 };
-testMistral();
+if (process.env.MISTRAL_API_KEY) {
+  testMistral();
+}
 
 const ollamaSystemPrompt = `You are a JSON API endpoint.
 RULES YOU MUST FOLLOW WITHOUT EXCEPTION:
@@ -41,6 +46,8 @@ RULES YOU MUST FOLLOW WITHOUT EXCEPTION:
 
 If you cannot comply, output exactly: {"error": "cannot comply"}
 `;
+
+const estimateTokens = (text: string): number => Math.ceil(text.length / 4);
 
 let groqTokensUsedToday = 0;
 let groqTokenResetTime = Date.now() + 24 * 60 * 60 * 1000;
@@ -68,6 +75,40 @@ const markGroqRateLimited = (retryAfterSeconds?: string) => {
   groqRateLimitedUntil = Date.now() + (seconds * 1000);
   console.warn(`Groq marked as rate limited for ${seconds}s`);
 };
+
+let groqTokensThisMinute = 0;
+let groqMinuteResetTime = Date.now() + 60 * 1000;
+
+const canUseGroq = (estimatedTokens: number): boolean => {
+  // Reset minute counter if needed
+  if (Date.now() > groqMinuteResetTime) {
+    groqTokensThisMinute = 0;
+    groqMinuteResetTime = Date.now() + 60 * 1000;
+  }
+  
+  // Check both limits
+  if (groqTokensUsedToday > 90000) return false;
+  if (groqTokensThisMinute + estimatedTokens > 10000) {
+    console.warn(`Groq per-minute limit approaching: ${groqTokensThisMinute}/12000 used this minute`);
+    return false;
+  }
+  
+  return true;
+};
+
+const trackGroqMinuteUsage = (tokens: number) => {
+  groqTokensThisMinute += tokens;
+  console.log(`Groq this minute: ${groqTokensThisMinute}/12000`);
+};
+
+export class CombinedProviderError extends Error {
+  errors: any[];
+  constructor(message: string, errors: any[]) {
+    super(message);
+    this.name = 'CombinedProviderError';
+    this.errors = errors;
+  }
+}
 
 const validateJSON = (raw: string) => {
   const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
@@ -187,6 +228,113 @@ export interface LLMOptions {
   expectJSON?: boolean;
 }
 
+interface AskOptions {
+  jsonMode: boolean;
+  expectJSON: boolean;
+  temperature: number;
+}
+
+export async function askGroq(
+  systemPrompt: string,
+  userPrompt: string,
+  options: AskOptions
+): Promise<string> {
+  const combinedPrompt = systemPrompt + '\n' + userPrompt;
+  const estimated = estimateTokens(combinedPrompt);
+  
+  if (!canUseGroq(estimated)) {
+    throw new Error('GROQ_LIMIT');
+  }
+
+  if (isGroqRateLimited()) {
+    throw new Error('GROQ_RATE_LIMITED');
+  }
+
+  const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+  const rawResponse = await groq.chat.completions.create({
+    model: 'llama-3.3-70b-versatile',
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt }
+    ],
+    temperature: options.temperature,
+    response_format: options.jsonMode ? { type: 'json_object' } : undefined,
+  }).asResponse();
+
+  const remainingHeader = rawResponse.headers.get('x-ratelimit-remaining-tokens');
+  const remaining = parseInt(remainingHeader || '99999');
+  const used = 100000 - remaining; // approximate
+
+  trackGroqUsage(used);
+  trackGroqMinuteUsage(estimated);
+
+  const response = await rawResponse.json() as any;
+  const result = response.choices[0]?.message?.content || '';
+
+  if (options.expectJSON) {
+    validateJSON(result);
+  }
+
+  return result;
+}
+
+export async function askOllama(
+  systemPrompt: string,
+  userPrompt: string,
+  options: AskOptions
+): Promise<string> {
+  const messages = [
+    { role: 'system' as const, content: systemPrompt },
+    { role: 'user' as const, content: userPrompt }
+  ];
+
+  const ollamaMessages = options.jsonMode ? [
+    {
+      role: 'system' as const,
+      content: ollamaSystemPrompt
+    },
+    ...messages
+  ] : messages;
+
+  const response = await ollama.chat.completions.create({
+    model: 'qwen3',
+    messages: ollamaMessages,
+    temperature: 0.1,
+    response_format: options.jsonMode ? { type: 'json_object' } : undefined,
+  });
+  const result = response.choices[0]?.message?.content || '';
+
+  if (options.expectJSON) {
+    validateJSON(result);
+  }
+
+  return result;
+}
+
+export async function askMistral(
+  systemPrompt: string,
+  userPrompt: string,
+  options: AskOptions
+): Promise<string> {
+  const response = await mistralClient.chat.completions.create({
+    model: 'mistral-small-latest',
+    messages: [
+      { role: 'system' as const, content: systemPrompt },
+      { role: 'user' as const, content: userPrompt }
+    ],
+    temperature: options.temperature,
+    response_format: options.jsonMode ? { type: 'json_object' } : undefined,
+  });
+  const content = response.choices?.[0]?.message?.content;
+  const result = typeof content === 'string' ? content : '';
+
+  if (options.expectJSON) {
+    validateJSON(result);
+  }
+
+  return result;
+}
+
 export async function askLLM(
   systemPrompt: string,
   userPrompt: string,
@@ -208,105 +356,67 @@ export async function askLLM(
     }
   }
 
-  // 1. Groq (primary)
-  if (groqTokensUsedToday > 90000) {
-    console.warn('Skipping Groq — near daily limit, using Ollama');
-  } else if (isGroqRateLimited()) {
-    console.warn('Skipping Groq — rate limited, using Ollama');
-  } else {
+  const opts = { jsonMode, expectJSON, temperature: temp };
+  const combinedPrompt = systemPrompt + '\n' + userPrompt;
+  const tokens = estimateTokens(combinedPrompt);
+  console.log(`Routing prompt: ~${tokens} tokens`);
+
+  const errors: any[] = [];
+
+  if (tokens > 8000) {
+    console.log('Large prompt → Mistral directly');
     try {
-      const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
-      const rawResponse = await groq.chat.completions.create({
-        model: 'llama-3.3-70b-versatile',
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt }
-        ],
-        temperature: temp,
-        response_format: jsonMode ? { type: 'json_object' } : undefined,
-      }).asResponse();
-
-      const remainingHeader = rawResponse.headers.get('x-ratelimit-remaining-tokens');
-      const remaining = parseInt(remainingHeader || '99999');
-      const used = 100000 - remaining; // approximate
-
-      if (trackGroqUsage(used) || groqTokensUsedToday > 90000) {
-        console.warn('Skipping Groq — near daily limit, using Ollama');
-        throw new Error('PROACTIVE_FALLBACK');
-      }
-
-      const response = await rawResponse.json() as any;
-      const result = response.choices[0]?.message?.content || '';
-
-      if (expectJSON) {
-        validateJSON(result);
-      }
-
-      return result;
+      return await askMistral(systemPrompt, userPrompt, opts);
     } catch (err: any) {
-      if (err.message !== 'PROACTIVE_FALLBACK') {
-        console.warn('Groq failed, falling back to Ollama...', err);
-        if (err.status === 429 || err.statusCode === 429) {
-          const retryAfter = err.headers?.get?.('retry-after') || err.headers?.['retry-after'] || '60';
-          markGroqRateLimited(retryAfter);
+      errors.push(err);
+      console.warn('Mistral failed, trying Ollama', err.message || err);
+      try {
+        return await askOllama(systemPrompt, userPrompt, opts);
+      } catch (ollamaErr: any) {
+        errors.push(ollamaErr);
+        console.error('All LLM providers failed for large prompt', errors);
+        throw new CombinedProviderError('All LLM providers unavailable', errors);
+      }
+    }
+  }
+
+  if (tokens > 3000 || !canUseGroq(tokens)) {
+    console.log('Medium prompt or Groq busy → Ollama → Mistral');
+    try {
+      return await askOllama(systemPrompt, userPrompt, opts);
+    } catch (ollamaErr: any) {
+      errors.push(ollamaErr);
+      try {
+        return await askMistral(systemPrompt, userPrompt, opts);
+      } catch (mistralErr: any) {
+        errors.push(mistralErr);
+        throw new CombinedProviderError('All LLM providers unavailable', errors);
+      }
+    }
+  }
+
+  console.log('Small prompt → Groq');
+  try {
+    return await askGroq(systemPrompt, userPrompt, opts);
+  } catch (err: any) {
+    errors.push(err);
+    if (err.status === 413 || err.status === 429 || err.message === 'GROQ_LIMIT' || err.message === 'GROQ_RATE_LIMITED' || err.statusCode === 429) {
+      if (err.status === 429 || err.statusCode === 429) {
+        const retryAfter = err.headers?.get?.('retry-after') || err.headers?.['retry-after'] || '60';
+        markGroqRateLimited(retryAfter);
+      }
+      try {
+        return await askOllama(systemPrompt, userPrompt, opts);
+      } catch (ollamaErr: any) {
+        errors.push(ollamaErr);
+        try {
+          return await askMistral(systemPrompt, userPrompt, opts);
+        } catch (mistralErr: any) {
+          errors.push(mistralErr);
+          throw new CombinedProviderError('All LLM providers unavailable', errors);
         }
       }
     }
-  }
-
-  // 2. Ollama (fallback)
-  try {
-    const messages = [
-      { role: 'system' as const, content: systemPrompt },
-      { role: 'user' as const, content: userPrompt }
-    ];
-
-    const ollamaMessages = jsonMode ? [
-      {
-        role: 'system' as const,
-        content: ollamaSystemPrompt
-      },
-      ...messages
-    ] : messages;
-
-    const response = await ollama.chat.completions.create({
-      model: 'qwen3',
-      messages: ollamaMessages,
-      temperature: 0.1,
-      response_format: jsonMode ? { type: 'json_object' } : undefined,
-    });
-    const result = response.choices[0]?.message?.content || '';
-
-    if (expectJSON) {
-      validateJSON(result);
-    }
-
-    return result;
-  } catch (err: any) {
-    console.warn('Ollama failed, falling back to Mistral API...', err);
-  }
-
-  // 3. Mistral API (emergency fallback)
-  try {
-    const response = await mistral.chat.complete({
-      model: 'mistral-small-latest',
-      messages: [
-        { role: 'system' as const, content: systemPrompt },
-        { role: 'user' as const, content: userPrompt }
-      ],
-      temperature: temp,
-      responseFormat: jsonMode ? { type: 'json_object' } : undefined,
-    });
-    const content = response.choices?.[0]?.message?.content;
-    const result = typeof content === 'string' ? content : '';
-
-    if (expectJSON) {
-      validateJSON(result);
-    }
-
-    return result;
-  } catch (err) {
-    console.error('Mistral API failed. All LLM providers exhausted.', err);
-    throw new Error('All LLM providers unavailable: ' + (err instanceof Error ? err.message : String(err)));
+    throw err;
   }
 }

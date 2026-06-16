@@ -1,9 +1,177 @@
 import { Router, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
-import { askLLM } from '../services/llm';
+import { askLLM, CombinedProviderError } from '../services/llm';
 import { VectorStore } from '../services/vectorStore';
 import * as diff from 'diff';
+
+const getProviderErrorMessage = (errors: any[]) => {
+  const hasRateLimit = errors.some(e => 
+    e.status === 429 || e.status === 413 || e.statusCode === 429 || e.message === 'GROQ_LIMIT' || e.message === 'GROQ_RATE_LIMITED'
+  );
+  const hasConnection = errors.some(e => 
+    e.code === 'ECONNREFUSED' || e.message?.includes('ECONNREFUSED')
+  );
+  
+  if (hasRateLimit && hasConnection) {
+    return {
+      title: 'AI providers temporarily busy',
+      message: 'Groq is at its token limit and Ollama is not running. Please run "ollama serve" in your terminal, then retry.',
+      actions: [
+        'Run: ollama serve',
+        'Or wait 1 minute for Groq to reset',
+      ]
+    };
+  }
+  
+  return {
+    title: 'All AI providers unavailable',
+    message: 'Please try again in a moment.',
+  };
+};
+
+// ─── Token-Aware Helpers ────────────────────────────────────────────────────
+
+/** Rough token estimate: ~4 chars per token */
+const estimateTokens = (text: string): number => Math.ceil(text.length / 4);
+
+// LLM response cache — keyed by prompt fingerprint, 5-minute TTL
+const llmCache = new Map<string, string>();
+
+const getCacheKey = (sys: string, usr: string): string =>
+  (sys + usr).slice(0, 500) + '|' + (sys + usr).slice(-500);
+
+const askLLMWithCache = async (
+  systemPrompt: string,
+  userPrompt: string,
+  options: any = {}
+): Promise<string> => {
+  const key = getCacheKey(systemPrompt, userPrompt);
+
+  // Force refresh (e.g. when user clicks Retry) — evict stale entry immediately
+  if (options.forceRefresh) {
+    llmCache.delete(key);
+    console.log('🔄 Cache cleared for forceRefresh');
+  }
+
+  if (llmCache.has(key)) {
+    const cached = llmCache.get(key)!;
+    // Only return cache if it contains a valid, non-error response
+    if (
+      cached &&
+      typeof cached === 'string' &&
+      cached.length > 10 &&
+      !cached.toLowerCase().startsWith('error') &&
+      !cached.includes('"error"')
+    ) {
+      console.log('⚡ LLM cache hit — valid response');
+      return cached;
+    } else {
+      // Cached value looks like an error — evict and fall through to fresh call
+      console.warn('⚠️ Cache had invalid/error response — clearing and retrying');
+      llmCache.delete(key);
+    }
+  }
+
+  try {
+    const result = await askLLM(systemPrompt, userPrompt, options);
+    // Only cache successful, non-trivial responses
+    if (result && result.length > 10) {
+      llmCache.set(key, result);
+      setTimeout(() => llmCache.delete(key), 5 * 60 * 1000);
+    }
+    return result;
+  } catch (err) {
+    // Never cache errors
+    llmCache.delete(key);
+    throw err;
+  }
+};
+
+/**
+ * Build a compact signature map from file contents.
+ * Extracts only imports, exports, and top-level function declarations.
+ * Reduces LOCATE stage context by ~10x vs sending full file contents.
+ */
+const buildSignatureMap = (
+  fileContents: Record<string, string>,
+  maxTotalTokens = 3000
+): Record<string, string> => {
+  const signatures: Record<string, string> = {};
+  let totalChars = 0;
+  const maxTotalChars = maxTotalTokens * 4; // ~4 chars per token
+
+  for (const [filePath, content] of Object.entries(fileContents)) {
+    if (totalChars >= maxTotalChars) break;
+
+    const lines = content.split('\n');
+    const sigs: string[] = [];
+
+    lines.forEach((line, i) => {
+      const trimmed = line.trim();
+
+      // Export functions — emit only the name, no parameters
+      if (trimmed.match(/^export\s+(async\s+)?function\s+(\w+)/)) {
+        const match = trimmed.match(/function\s+(\w+)/);
+        if (match) sigs.push(`L${i+1}: export function ${match[1]}()`);
+      }
+      // Export consts
+      else if (trimmed.match(/^export\s+const\s+(\w+)\s*=/)) {
+        const match = trimmed.match(/const\s+(\w+)/);
+        if (match) sigs.push(`L${i+1}: export const ${match[1]}`);
+      }
+      // Imports — shorten to just the source module
+      else if (trimmed.match(/^import\s+/)) {
+        const fromMatch = trimmed.match(/from\s+['"]([ ^'"]+)['"]/);
+        if (fromMatch) sigs.push(`L${i+1}: import from '${fromMatch[1]}'`);
+      }
+    });
+
+    // Hard cap: max 10 signatures per file
+    const topSigs = sigs.slice(0, 10);
+    const fileSig = `=== ${filePath} ===\n${topSigs.join('\n')}`;
+
+    if (totalChars + fileSig.length > maxTotalChars) break;
+
+    signatures[filePath] = topSigs.join('\n');
+    totalChars += fileSig.length;
+  }
+
+  return signatures;
+};
+
+/**
+ * Extract only the target function + 5 lines context for the EXECUTE stage.
+ * Reduces LLM context from a full file (~200 lines) to ~50 lines.
+ */
+const extractFunctionForLLM = (fileContent: string, funcName: string): string => {
+  if (!funcName || funcName === 'GLOBAL SCOPE' || funcName === 'GLOBAL') {
+    return fileContent.slice(0, 3000); // first 3000 chars for global-scope changes
+  }
+
+  const lines = fileContent.split('\n');
+  const startIdx = lines.findIndex(line =>
+    line.includes(`function ${funcName}`) ||
+    line.includes(`${funcName} =`) ||
+    line.includes(`${funcName}(`)
+  );
+
+  if (startIdx === -1) return fileContent; // fallback to full file
+
+  // Brace-counting to find end of function body
+  let depth = 0, started = false, endIdx = startIdx;
+  for (let i = startIdx; i < lines.length; i++) {
+    for (const char of lines[i]) {
+      if (char === '{') { depth++; started = true; }
+      if (char === '}') depth--;
+    }
+    if (started && depth === 0) { endIdx = i; break; }
+  }
+
+  const contextStart = Math.max(0, startIdx - 5);
+  const contextEnd = Math.min(lines.length - 1, endIdx + 5);
+  return lines.slice(contextStart, contextEnd + 1).join('\n');
+};
 
 const router = Router();
 
@@ -90,36 +258,88 @@ function getRepoPath(repoId: string): string {
 
 // Helpers for Stage 1 (Locate), Stage 2 (Plan), and Stage 3 (Execute)
 
+// ─── File-load Guards ──────────────────────────────────────────────────────
+
+/** Max chars to load per file — ~3 750 tokens. Anything larger is skipped. */
+const MAX_FILE_SIZE_FOR_LLM = 15_000;
+
+/** Extensions that are never source code — skip them entirely. */
+const SKIP_EXTENSIONS = new Set([
+  '.json', '.csv', '.lock', '.log',
+  '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.ico',
+  '.woff', '.woff2', '.ttf', '.eot', '.otf',
+  '.mp4', '.mp3', '.wav', '.ogg',
+  '.zip', '.gz', '.tar', '.rar',
+  '.pdf', '.docx', '.xlsx',
+]);
+
+/** Path segments that indicate non-source directories. */
+const SKIP_PATH_SEGMENTS = [
+  '/data/', '/dist/', '/build/',
+  '/.next/', '/node_modules/',
+  'package-lock', 'yarn.lock', 'pnpm-lock',
+];
+
+const shouldSkipFile = (filePath: string): boolean => {
+  const ext = path.extname(filePath).toLowerCase();
+  if (SKIP_EXTENSIONS.has(ext)) return true;
+  const normalized = filePath.replace(/\\/g, '/');
+  if (SKIP_PATH_SEGMENTS.some(seg => normalized.includes(seg))) return true;
+  return false;
+};
+
+const loadFileForLLM = (fullPath: string): string | null => {
+  try {
+    const content = fs.readFileSync(fullPath, 'utf8');
+    if (content.length > MAX_FILE_SIZE_FOR_LLM) {
+      console.warn(`⏭️  Skipping large file: ${fullPath} (${content.length} chars > ${MAX_FILE_SIZE_FOR_LLM} limit)`);
+      return null;
+    }
+    return content;
+  } catch {
+    return null;
+  }
+};
+
 function getAllRepositoryFiles(repoPath: string): Map<string, string> {
   const allFiles = new Map<string, string>();
-  
+
   function traverse(dir: string) {
     const items = fs.readdirSync(dir);
     for (const item of items) {
       if (['node_modules', '.git', '.next', 'dist', 'build', '.repos'].includes(item)) {
         continue;
       }
-      
+
       const fullPath = path.join(dir, item);
       const stat = fs.statSync(fullPath);
-      
+
       if (stat.isDirectory()) {
         traverse(fullPath);
       } else {
         const ext = path.extname(item).toLowerCase();
-        if (['.js', '.ts', '.tsx', '.jsx', '.css', '.html', '.json', '.md', '.py', '.go', '.java', '.c', '.cpp', '.h', '.cs', '.rs'].includes(ext)) {
-          try {
-            const content = fs.readFileSync(fullPath, 'utf8');
-            const relPath = path.relative(repoPath, fullPath).replace(/\\/g, '/');
-            allFiles.set(relPath, content);
-          } catch (e) {
-            // ignore
-          }
+        // Only load recognised source-code extensions
+        if (![ '.js', '.ts', '.tsx', '.jsx', '.css', '.html', '.md',
+                '.py', '.go', '.java', '.c', '.cpp', '.h', '.cs', '.rs' ].includes(ext)) {
+          continue;
+        }
+
+        const relPath = path.relative(repoPath, fullPath).replace(/\\/g, '/');
+
+        // Skip data / asset paths before even reading the file
+        if (shouldSkipFile(relPath)) {
+          console.log(`⏭️  Skipping file by path rule: ${relPath}`);
+          continue;
+        }
+
+        const content = loadFileForLLM(fullPath);
+        if (content !== null) {
+          allFiles.set(relPath, content);
         }
       }
     }
   }
-  
+
   if (fs.existsSync(repoPath)) {
     traverse(repoPath);
   }
@@ -639,7 +859,13 @@ export const applySurgicalChange = async (fileContent: string, change: any): Pro
   return fileContent;
 };
 
-export const validateModifiedCode = (original: string, modified: string) => {
+const isTestFile = (filePath: string): boolean =>
+  filePath.includes('.test.') ||
+  filePath.includes('.spec.') ||
+  filePath.includes('__tests__') ||
+  filePath.includes('/tests/');
+
+export const validateModifiedCode = (original: string, modified: string, filePath = '') => {
   const issues: string[] = [];
   
   if (modified.length < original.length * 0.5) {
@@ -693,15 +919,41 @@ export const validateModifiedCode = (original: string, modified: string) => {
   }
 
   const ALWAYS_SAFE = new Set([
-    'random',      // common parameter name
-    'callback',    // common parameter name  
-    'resolve',     // Promise parameter
-    'reject',      // Promise parameter
-    'next',        // Express middleware parameter
-    'err',         // error callback parameter
-    'done',        // callback parameter
-    'fn',          // function parameter
-    'handler',     // common parameter name
+    // Common parameter names
+    'random', 'callback', 'resolve', 'reject', 'next',
+    'err', 'done', 'fn', 'handler',
+    // Node.js assert methods (called as assert.X — dot stripped by regex below)
+    'equal', 'deepEqual', 'notEqual', 'notDeepEqual',
+    'strictEqual', 'deepStrictEqual', 'notStrictEqual', 'notDeepStrictEqual',
+    'ok', 'fail', 'throws', 'doesNotThrow', 'rejects', 'doesNotReject',
+    'ifError', 'match', 'doesNotMatch',
+    // JSON methods
+    'stringify', 'parse',
+    // Array methods
+    'forEach', 'map', 'filter', 'reduce', 'reduceRight', 'find',
+    'findIndex', 'findLast', 'findLastIndex', 'some', 'every',
+    'includes', 'slice', 'splice', 'push', 'pop', 'shift', 'unshift',
+    'sort', 'reverse', 'flat', 'flatMap', 'join', 'indexOf', 'lastIndexOf',
+    'fill', 'copyWithin', 'at', 'concat',
+    // Object methods
+    'keys', 'values', 'entries', 'assign', 'freeze', 'seal',
+    'create', 'defineProperty', 'defineProperties', 'getPrototypeOf',
+    'hasOwnProperty', 'hasOwn', 'fromEntries', 'getOwnPropertyNames',
+    // String methods
+    'split', 'trim', 'trimStart', 'trimEnd', 'replace', 'replaceAll',
+    'includes', 'startsWith', 'endsWith', 'slice', 'substring', 'substr',
+    'toLowerCase', 'toUpperCase', 'padStart', 'padEnd', 'repeat',
+    'charAt', 'charCodeAt', 'indexOf', 'lastIndexOf', 'search', 'matchAll',
+    // Promise / async methods
+    'then', 'catch', 'finally', 'all', 'allSettled', 'any', 'race',
+    // Console
+    'log', 'warn', 'error', 'info', 'debug', 'trace', 'dir', 'table',
+    // Test runner (Jest / Mocha / Node test)
+    'test', 'describe', 'it', 'beforeEach', 'afterEach',
+    'before', 'after', 'beforeAll', 'afterAll',
+    'expect', 'toBe', 'toEqual', 'toStrictEqual', 'toThrow',
+    'toHaveBeenCalled', 'toHaveBeenCalledWith', 'toMatchObject',
+    'not', 'resolves', 'rejects',
   ]);
 
   // Extract all globally known names to whitelist
@@ -723,47 +975,56 @@ export const validateModifiedCode = (original: string, modified: string) => {
     ...ALWAYS_SAFE,
   ]);
 
-  // Now check for orphaned calls excluding all known names
-  const functionCalls = [...modified.matchAll(/\b(\w+)\s*\(/g)]
-    .map(m => m[1])
-    .filter(name => !globallyKnown.has(name));
+  // Skip orphan check entirely for test files — assert chains, describe blocks,
+  // and mock patterns cause too many false positives.
+  if (!isTestFile(filePath)) {
+    // Extract function calls, but EXCLUDE method calls (object.method())
+    // by requiring the match is NOT preceded by a dot or word char.
+    const functionCalls = [
+      ...modified.matchAll(
+        /(?<![.\w])\b((?!if|else|for|while|switch|return|typeof|instanceof|new|delete|void|throw|catch|class|import|export|async|await|function)\w+)\s*\(/g
+      )
+    ]
+      .map(m => m[1])
+      .filter(name => {
+        if (globallyKnown.has(name)) return false;
+        // Double-check: if it only ever appears as a method call, skip it
+        const asMethod = new RegExp(`\.${name}\\s*\\(`);
+        const asStandalone = new RegExp(`(?<![.\\w])\\b${name}\\s*\\(`);
+        if (asMethod.test(modified) && !asStandalone.test(modified)) return false;
+        return true;
+      });
 
-  const functionDefs = new Set<string>([
-    ...[...modified.matchAll(/function\s+(\w+)/g)].map(m => m[1]),
-    ...[...modified.matchAll(/const\s+(\w+)\s*=/g)].map(m => m[1]),
-    ...[...modified.matchAll(/let\s+(\w+)\s*=/g)].map(m => m[1]),
-    ...[...modified.matchAll(/var\s+(\w+)\s*=/g)].map(m => m[1]),
-  ]);
+    const functionDefs = new Set<string>([
+      ...[...modified.matchAll(/function\s+(\w+)/g)].map(m => m[1]),
+      ...[...modified.matchAll(/const\s+(\w+)\s*=/g)].map(m => m[1]),
+      ...[...modified.matchAll(/let\s+(\w+)\s*=/g)].map(m => m[1]),
+      ...[...modified.matchAll(/var\s+(\w+)\s*=/g)].map(m => m[1]),
+    ]);
 
-  const orphaned = functionCalls.filter(
-    call => !functionDefs.has(call)
-  );
+    const orphaned = functionCalls.filter(call => !functionDefs.has(call));
 
-  if (orphaned.length > 0) {
-    orphaned.forEach(name => {
-      // Find the line where it's called
-      const lines = modified.split('\n');
-      const callLines = lines
-        .map((line, i) => ({ line, num: i + 1 }))
-        .filter(({ line }) => new RegExp(`\\b${name}\\s*\\(`).test(line));
-      
-      console.warn(`Flagged '${name}' called at:`, 
-        callLines.map(l => `line ${l.num}: ${l.line.trim()}`));
-    });
+    if (orphaned.length > 0) {
+      orphaned.forEach(name => {
+        const lines = modified.split('\n');
+        const callLines = lines
+          .map((line, i) => ({ line, num: i + 1 }))
+          .filter(({ line }) => new RegExp(`(?<![.\\w])\\b${name}\\s*\\(`).test(line));
+        console.warn(`Flagged '${name}' called at:`,
+          callLines.map(l => `line ${l.num}: ${l.line.trim()}`));
+      });
 
-    // Extra filter: only flag if it's called MORE than once
-    // (single calls are likely valid external references)
-    const trulyOrphaned = orphaned.filter(name => {
-      const occurrences = (modified.match(
-        new RegExp(`\\b${name}\\s*\\(`, 'g')
-      ) || []).length;
-      return occurrences > 1 && !globallyKnown.has(name);
-    });
+      // Extra filter: only flag if called MORE than once as a standalone
+      // (single calls are likely valid external references)
+      const trulyOrphaned = orphaned.filter(name => {
+        const standalonePattern = new RegExp(`(?<![.\\w])\\b${name}\\s*\\(`, 'g');
+        const occurrences = (modified.match(standalonePattern) || []).length;
+        return occurrences > 1;
+      });
 
-    if (trulyOrphaned.length > 0) {
-      issues.push(
-        `Possibly undefined functions called: ${trulyOrphaned.join(', ')}`
-      );
+      if (trulyOrphaned.length > 0) {
+        issues.push(`Possibly undefined functions called: ${trulyOrphaned.join(', ')}`);
+      }
     }
   }
 
@@ -846,10 +1107,21 @@ router.post('/plan', async (req: Request, res: Response): Promise<any> => {
     const fileContents: Record<string, string> = {};
 
     for (const filePath of affectedFiles) {
-      const fullPath = path.join(repoPath, normalizeFilePath(filePath));
+      const relNorm = normalizeFilePath(filePath);
+
+      // Skip data/asset files before reading
+      if (shouldSkipFile(relNorm)) {
+        console.log(`⏭️  Skipping data/asset file for LOCATE: ${relNorm}`);
+        continue;
+      }
+
+      const fullPath = path.join(repoPath, relNorm);
       if (fs.existsSync(fullPath)) {
-        fileContents[filePath] = fs.readFileSync(fullPath, 'utf8');
-        console.log('Loaded actual content for:', filePath, fileContents[filePath].length, 'chars');
+        const content = loadFileForLLM(fullPath);
+        if (content !== null) {
+          fileContents[filePath] = content;
+          console.log('Loaded actual content for:', filePath, content.length, 'chars');
+        }
       }
     }
 
@@ -922,28 +1194,54 @@ Analyze the code and return ONLY this JSON, nothing else:
   ]
 }`;
 
-    const locationUserPrompt = `
-ACTUAL FILE CONTENTS (copy code EXACTLY from these):
-${Object.entries(fileContents).map(([filePath, content]) => `
+    // Fix 1: Send compact signature map (~500 tokens) instead of full file contents (~5000 tokens)
+    const signatureMap = buildSignatureMap(fileContents);
+
+    const MAX_FILES_IN_LOCATE = 10;
+    const topRelevantFiles = Object.entries(signatureMap)
+      .slice(0, MAX_FILES_IN_LOCATE);
+
+    const buildLocationUserPrompt = (sigs: [string, string][], context: string) => {
+      return `
+CODEBASE SIGNATURES (function names, imports, exports — with line numbers):
+${sigs.map(([filePath, fileSigs]) => `
 === ${filePath} ===
-${content}
+${fileSigs}
 `).join('\n')}
 
-CRITICAL RULES for currentCode field:
-1. Copy code CHARACTER FOR CHARACTER from the files above
-2. NEVER invent or paraphrase code
-3. NEVER use '...' or placeholders of any kind
-4. Copy minimum 2-3 full lines to ensure uniqueness
-5. Include 'export' keyword if present in the original
-6. Use the exact parameter names from the actual signature
-7. If you cannot find the exact code, say so in the reason field
-   and leave currentCode as an empty string
+RULES for currentCode field:
+1. Signatures show line numbers (L<n>:) — use them as lineHint guidance
+2. NEVER use '...' or placeholders of any kind
+3. Copy exact code character-for-character from the context chunks below
+4. If you cannot find the exact code, leave currentCode as an empty string
+   and rely on the function name + lineHint for location
 
-Relevant code chunks:
-${contextBlock}
+Relevant code chunks (for exact code snippets):
+${context}
 
 User Request: ${userRequest}`;
-    const locationResultText = await askLLM(locationSystemPrompt, locationUserPrompt, { jsonMode: true, temperature: 0.1, expectJSON: true });
+    };
+
+    let locationUserPrompt = buildLocationUserPrompt(topRelevantFiles, contextBlock);
+    let locateTokenEstimate = estimateTokens(locationSystemPrompt) + estimateTokens(locationUserPrompt);
+    console.log(`LOCATE stage: ~${locateTokenEstimate} tokens`);
+
+    // Hard gate: if still over 4000 tokens, reduce further
+    if (locateTokenEstimate > 4000) {
+      console.warn('LOCATE prompt too large, reducing to 5 files');
+      const reducedFiles = topRelevantFiles.slice(0, 5);
+      const reducedFilePaths = new Set(reducedFiles.map(([fp]) => fp));
+      const reducedContextBlock = semanticChunks
+        .filter(chunk => reducedFilePaths.has(normalizeFilePath(chunk.metadata.path)))
+        .map(chunk => `--- File: ${chunk.metadata.path} ---\n${chunk.text}\n`)
+        .join('\n');
+      locationUserPrompt = buildLocationUserPrompt(reducedFiles, reducedContextBlock);
+      locateTokenEstimate = estimateTokens(locationSystemPrompt) + estimateTokens(locationUserPrompt);
+      console.log(`LOCATE stage (reduced): ~${locateTokenEstimate} tokens`);
+    }
+
+    const forceRefresh = (req.body as any).forceRefresh || false;
+    const locationResultText = await askLLMWithCache(locationSystemPrompt, locationUserPrompt, { jsonMode: true, temperature: 0.1, expectJSON: true, forceRefresh });
 
     let aiAnalysis: any = { locations: [], dependencies: [], conflictingLogic: [], newFunctionsNeeded: [] };
     try {
@@ -1097,8 +1395,30 @@ Return plan as JSON matching this format:
   }
 }`;
 
-    const planningUserPrompt = `Relevant code chunks:\n${contextBlock}\n\nUser Request: ${userRequest}`;
-    const planningResultText = await askLLM(planningSystemPrompt, planningUserPrompt, { jsonMode: true, temperature: 0.1, expectJSON: true });
+    // Fix 2: Load ONLY the files identified by LOCATE (not the entire context block)
+    const locatedFilePaths = Array.from(new Set(
+      locationAnalysis.locations.map((l: any) => normalizeFilePath(l.file)).filter(Boolean)
+    ));
+    const relevantFileContents: Record<string, string> = {};
+    for (const fp of locatedFilePaths) {
+      if (fileContents[fp]) {
+        relevantFileContents[fp] = fileContents[fp]; // reuse already-loaded content
+      } else {
+        const fullPathFp = path.join(repoPath, normalizeFilePath(fp));
+        if (fs.existsSync(fullPathFp)) {
+          relevantFileContents[fp] = fs.readFileSync(fullPathFp, 'utf8');
+        }
+      }
+    }
+    const relevantContentBlock = Object.entries(relevantFileContents)
+      .map(([fp, content]) => `=== ${fp} ===\n${content}`)
+      .join('\n\n');
+
+    const planTokenEstimate = estimateTokens(planningSystemPrompt) + estimateTokens(relevantContentBlock || contextBlock);
+    console.log(`PLAN stage: ~${planTokenEstimate} tokens (${locatedFilePaths.length} file(s) from LOCATE, vs ${affectedFiles.length} affected files)`);
+
+    const planningUserPrompt = `Relevant files (${locatedFilePaths.length} identified by locate analysis):\n${relevantContentBlock || contextBlock}\n\nUser Request: ${userRequest}`;
+    const planningResultText = await askLLMWithCache(planningSystemPrompt, planningUserPrompt, { jsonMode: true, temperature: 0.1, expectJSON: true, forceRefresh });
 
     let plan: any;
     try {
@@ -1153,15 +1473,20 @@ Return plan as JSON matching this format:
       }
     }
 
-    res.json(plan);
+    res.json({
+      ...plan,
+      _tokenUsage: {
+        locate: locateTokenEstimate,
+        plan: planTokenEstimate,
+        total: locateTokenEstimate + planTokenEstimate,
+      },
+    });
   } catch (error: any) {
     console.error('Plan Generation Error:', error);
-    if (error.message && error.message.includes('All LLM providers unavailable')) {
-      return res.status(503).json({
-        error: "AI providers temporarily unavailable",
-        message: "Groq daily limit reached and Ollama is not running. Options: wait 21 minutes for Groq to reset, run 'ollama serve' in terminal, or add MISTRAL_API_KEY to .env",
-        retryAfter: 1268
-      });
+    if (error.name === 'CombinedProviderError' || (error.message && error.message.includes('All LLM providers unavailable'))) {
+      const errorsList = error.errors || [];
+      const errorDetail = getProviderErrorMessage(errorsList);
+      return res.status(503).json(errorDetail);
     }
     res.status(500).json({ error: error.message });
   }
@@ -1313,6 +1638,11 @@ router.post('/generate', async (req: Request, res: Response): Promise<any> => {
                 newCode = newCode.replace(change.currentCode, '').trim();
               }
             } else {
+              // Fix 3: Send only the target function + 5 lines context, not the full file
+              const functionContext = extractFunctionForLLM(fileContent, change.function);
+              const executeTokenEstimate = estimateTokens(change.currentCode || '') + estimateTokens(functionContext);
+              console.log(`EXECUTE stage: ~${executeTokenEstimate} tokens for ${change.function} (function context only, not full ${estimateTokens(fileContent)}-token file)`);
+
               const systemPrompt = `You are a senior software engineer making a precise code change.
 
 ## Your process:
@@ -1322,7 +1652,8 @@ Read this code snippet carefully:
 ${change.currentCode}
 
 It is inside function '${change.function}' in file '${activePath}'.
-The full file context is: ${fileContent}
+Function context (surrounding code for reference):
+${functionContext}
 
 STEP 2 — PLAN
 Before writing anything, think:
@@ -1402,9 +1733,10 @@ Current code: ${change.currentCode}`;
       let validationResult = validateModifiedCode(originalContent, finalContent);
       let retries = 0;
 
-      while (!validationResult.valid && retries < 2) {
+      // Fix 4: Reduced from 2 retries to 1 — each retry doubles token usage
+      while (!validationResult.valid && retries < 1) {
         retries++;
-        console.log(`Validation failed for ${relPath}. Running self-healing retry ${retries}/2:`, validationResult.issues);
+        console.log(`Validation failed for ${relPath}. Running self-healing retry ${retries}/1:`, validationResult.issues);
         
         const retrySystemPrompt = `You are a senior software engineer fixing a code change.
 Your previous attempt had the following validation issues:
@@ -1417,10 +1749,8 @@ Fix ALL of these before responding:
 - Return the COMPLETE corrected file
 - No markdown, no code fences, raw code only`;
 
-        const retryUserPrompt = `Original file content:
-${originalContent}
-
-Currently modified code (with issues):
+        // Send only the modified file (not both original + modified) to save tokens
+        const retryUserPrompt = `Modified code (fix ALL of the listed issues above):
 ${validationResult.modified}`;
 
         let retryContent = await askLLM(retrySystemPrompt, retryUserPrompt, false, 0.1);
@@ -1441,7 +1771,7 @@ ${validationResult.modified}`;
       }
 
       if (!validationResult.valid) {
-        throw new Error(`Code validation failed for ${relPath} after 2 self-healing retries: ${validationResult.issues.join(', ')}`);
+        throw new Error(`Code validation failed for ${relPath} after 1 self-healing retry: ${validationResult.issues.join(', ')}`);
       } else {
         filesContentMap.set(relPath, validationResult.modified);
       }
@@ -1511,12 +1841,10 @@ ${validationResult.modified}`;
     });
   } catch (error: any) {
     console.error('Code Generation Error:', error);
-    if (error.message && error.message.includes('All LLM providers unavailable')) {
-      return res.status(503).json({
-        error: "AI providers temporarily unavailable",
-        message: "Groq daily limit reached and Ollama is not running. Options: wait 21 minutes for Groq to reset, run 'ollama serve' in terminal, or add MISTRAL_API_KEY to .env",
-        retryAfter: 1268
-      });
+    if (error.name === 'CombinedProviderError' || (error.message && error.message.includes('All LLM providers unavailable'))) {
+      const errorsList = error.errors || [];
+      const errorDetail = getProviderErrorMessage(errorsList);
+      return res.status(503).json(errorDetail);
     }
     res.status(500).json({ error: error.message });
   }
