@@ -164,25 +164,27 @@ const ChatInterface = forwardRef<ChatInterfaceHandle, ChatInterfaceProps>(functi
     sendMessage: (text: string) => sendMessage(text),
   }));
 
+  const getTimestamp = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
   const sendMessage = async (text: string, skipClassify = false) => {
     if (!text.trim() || isLoading) return;
 
     // ── Risk Radar routing (before any fetch) ─────────────────────────────
     if (!skipClassify && isRiskRadarRequest(text)) {
-      const userMsg: ChatMessage = { role: 'user', content: text };
+      const userMsg: ChatMessage = { role: 'user', content: text, timestamp: getTimestamp() };
       setMessages(prev => [...prev, userMsg]);
       setInput('');
       riskRadar.startAnalysis(text, repoUrl);
       return;
     }
 
-    const userMsg: ChatMessage = { role: 'user', content: text };
+    const userMsg: ChatMessage = { role: 'user', content: text, timestamp: getTimestamp() };
     const newMessages = [...messages, userMsg];
     setMessages(newMessages);
     setInput('');
     setIsLoading(true);
 
-    const assistantPlaceholder: ChatMessage = { role: 'assistant', content: '' };
+    const assistantPlaceholder: ChatMessage = { role: 'assistant', content: '', timestamp: getTimestamp() };
     setMessages(prev => [...prev, assistantPlaceholder]);
 
     console.log('Sending message with activeFile:', localActiveFile);
@@ -234,7 +236,11 @@ const ChatInterface = forwardRef<ChatInterfaceHandle, ChatInterfaceProps>(functi
           const chunk = decoder.decode(value, { stream: true });
           setMessages(prev => {
             const updated = [...prev];
-            updated[updated.length - 1] = { role: 'assistant', content: updated[updated.length - 1].content + chunk };
+            updated[updated.length - 1] = {
+              role: 'assistant',
+              content: updated[updated.length - 1].content + chunk,
+              timestamp: updated[updated.length - 1].timestamp || getTimestamp()
+            };
             return updated;
           });
         }
@@ -242,7 +248,11 @@ const ChatInterface = forwardRef<ChatInterfaceHandle, ChatInterfaceProps>(functi
     } catch {
       setMessages(prev => {
         const updated = [...prev];
-        updated[updated.length - 1] = { role: 'assistant', content: 'Sorry, I encountered an error. Please try again.' };
+        updated[updated.length - 1] = {
+          role: 'assistant',
+          content: 'Sorry, I encountered an error. Please try again.',
+          timestamp: updated[updated.length - 1].timestamp || getTimestamp()
+        };
         return updated;
       });
     } finally {
@@ -377,14 +387,21 @@ const ChatInterface = forwardRef<ChatInterfaceHandle, ChatInterfaceProps>(functi
                   backdropFilter: 'blur(10px)',
                 }}
               >
-                {msg.role === 'user' ? (
-                  <p className="text-sm text-white leading-relaxed">{msg.content}</p>
-                ) : (
-                  <MessageContent
-                    content={msg.content}
-                    isStreaming={isLoading && idx === messages.length - 1 && msg.content !== ''}
-                  />
-                )}
+                <div className="flex flex-col gap-1">
+                  {msg.role === 'user' ? (
+                    <p className="text-sm text-white leading-relaxed">{msg.content}</p>
+                  ) : (
+                    <MessageContent
+                      content={msg.content}
+                      isStreaming={isLoading && idx === messages.length - 1 && msg.content !== ''}
+                    />
+                  )}
+                  {msg.timestamp && (
+                    <span className="text-[9px] text-gray-500 self-end mt-1 select-none font-mono">
+                      {msg.timestamp}
+                    </span>
+                  )}
+                </div>
                 {/* Loading dots */}
                 {isLoading && idx === messages.length - 1 && msg.content === '' && (
                   <div className="flex gap-1 py-1">

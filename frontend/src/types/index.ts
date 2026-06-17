@@ -13,6 +13,7 @@ export interface FileNode {
 export interface ChatMessage {
   role: 'user' | 'assistant' | 'system';
   content: string;
+  timestamp?: string;
 }
 
 export interface VectorDocument {

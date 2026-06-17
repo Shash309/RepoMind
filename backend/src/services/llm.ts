@@ -145,38 +145,122 @@ const validateJSON = (raw: string) => {
 };
 
 export async function askLLMStream(systemPrompt: string, userPrompt: string, res: Response) {
-  let responseStream;
-  let usedFallback = false;
-  
-  const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+  const combinedPrompt = systemPrompt + '\n' + userPrompt;
+  const tokens = estimateTokens(combinedPrompt);
+  console.log(`Routing streaming prompt: ~${tokens} tokens`);
 
-  try {
-    responseStream = await groq.chat.completions.create({
-      model: 'llama-3.3-70b-versatile',
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt }
-      ],
-      temperature: 0.1,
-      stream: true,
+  interface StreamProvider {
+    name: string;
+    fn: () => Promise<any>;
+  }
+
+  const providers: StreamProvider[] = [];
+
+  if (tokens > 8000) {
+    // Large prompt: Mistral -> Ollama
+    providers.push({
+      name: 'Mistral',
+      fn: () => mistralClient.chat.completions.create({
+        model: 'mistral-small-latest',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        temperature: 0.1,
+        stream: true,
+      })
     });
-  } catch (err) {
-    console.warn('Groq unavailable or failed, falling back to Ollama (local)...', err);
-    usedFallback = true;
-    
-    responseStream = await ollama.chat.completions.create({
-      model: 'qwen3', // Update model if necessary
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt }
-      ],
-      stream: true,
+    providers.push({
+      name: 'Ollama',
+      fn: () => ollama.chat.completions.create({
+        model: 'qwen3',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        stream: true,
+      })
+    });
+  } else {
+    // Small/Medium prompt: Groq -> Ollama -> Mistral
+    if (canUseGroq(tokens) && !isGroqRateLimited()) {
+      providers.push({
+        name: 'Groq',
+        fn: () => {
+          const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+          return groq.chat.completions.create({
+            model: 'llama-3.3-70b-versatile',
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userPrompt }
+            ],
+            temperature: 0.1,
+            stream: true,
+          });
+        }
+      });
+    }
+    providers.push({
+      name: 'Ollama',
+      fn: () => ollama.chat.completions.create({
+        model: 'qwen3',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        stream: true,
+      })
+    });
+    providers.push({
+      name: 'Mistral',
+      fn: () => mistralClient.chat.completions.create({
+        model: 'mistral-small-latest',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        temperature: 0.1,
+        stream: true,
+      })
     });
   }
+
+  let responseStream;
+  let activeProviderName = '';
+  const errors: any[] = [];
+
+  for (const provider of providers) {
+    try {
+      console.log(`[Stream] Attempting stream with ${provider.name}...`);
+      responseStream = await provider.fn();
+      activeProviderName = provider.name;
+      console.log(`[Stream] Success initializing stream with ${provider.name}`);
+      break;
+    } catch (err: any) {
+      console.warn(`[Stream] Provider ${provider.name} failed during initialization:`, err.message || err);
+      errors.push(err);
+      if (provider.name === 'Groq') {
+        if (err.status === 429 || err.statusCode === 429) {
+          const retryAfter = err.headers?.get?.('retry-after') || err.headers?.['retry-after'] || '60';
+          markGroqRateLimited(retryAfter);
+        }
+      }
+    }
+  }
+
+  if (!responseStream) {
+    console.error('[Stream] All streaming providers failed:', errors);
+    res.status(500).json({ error: 'All streaming providers failed', details: errors.map(e => e.message || e) });
+    return;
+  }
+
+  const preferredProvider = tokens > 8000 ? 'Mistral' : 'Groq';
+  const usedFallback = activeProviderName !== preferredProvider;
 
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('X-Fallback-Used', usedFallback ? 'true' : 'false');
+  res.setHeader('X-Active-Provider', activeProviderName);
   res.flushHeaders();
 
   let buffer = '';

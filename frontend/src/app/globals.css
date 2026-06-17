@@ -233,3 +233,26 @@ body {
   color: #8b8ba0;
   font-style: italic;
 }
+
+.prose-dark table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1.5rem 0;
+  font-size: 0.9rem;
+}
+
+.prose-dark th, .prose-dark td {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 0.75rem 1rem;
+  text-align: left;
+}
+
+.prose-dark th {
+  background: rgba(124, 58, 237, 0.1);
+  color: #f1f0f5;
+  font-weight: 600;
+}
+
+.prose-dark tr:nth-child(even) {
+  background: rgba(255, 255, 255, 0.01);
+}

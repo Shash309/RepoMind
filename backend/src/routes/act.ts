@@ -178,6 +178,55 @@ const router = Router();
 // Store original file contents in memory: rollbackId -> [{ path, content }]
 const rollbackStore = new Map<string, Array<{ path: string; content: string | null }>>();
 
+const sanitizeJsonString = (str: string): string => {
+  let inString = false;
+  let isEscaped = false;
+  let result = '';
+
+  for (let i = 0; i < str.length; i++) {
+    const char = str[i];
+
+    if (isEscaped) {
+      result += char;
+      isEscaped = false;
+      continue;
+    }
+
+    if (char === '\\') {
+      isEscaped = true;
+      result += char;
+      continue;
+    }
+
+    if (char === '"') {
+      inString = !inString;
+      result += char;
+      continue;
+    }
+
+    if (inString) {
+      if (char === '\n') {
+        result += '\\n';
+      } else if (char === '\r') {
+        result += '\\r';
+      } else if (char === '\t') {
+        result += '\\t';
+      } else {
+        const code = char.charCodeAt(0);
+        if (code < 32) {
+          // Ignore other control characters
+        } else {
+          result += char;
+        }
+      }
+    } else {
+      result += char;
+    }
+  }
+
+  return result;
+};
+
 const safeParseJSON = (raw: string | null | undefined): any => {
   if (!raw || typeof raw !== 'string') {
     throw new Error('Empty or non-string response');
@@ -241,13 +290,24 @@ const safeParseJSON = (raw: string | null | undefined): any => {
   }
   
   const jsonStr = cleaned.slice(jsonStart, jsonEnd + 1);
+  const sanitized = sanitizeJsonString(jsonStr);
   
   try {
-    return JSON.parse(jsonStr);
+    return JSON.parse(sanitized);
   } catch (err: any) {
     console.error('JSON parse failed on cleaned string:', 
       jsonStr.slice(0, 200));
-    throw new Error(`JSON parse error: ${err.message}`);
+    // Try to repair common issues
+    const repaired = jsonStr
+      .replace(/,\s*([}\]])/g, '$1')
+      .replace(/'/g, '"')
+      .replace(/(\w+):\s*"/g, '"$1": "');
+    const sanitizedRepaired = sanitizeJsonString(repaired);
+    try {
+      return JSON.parse(sanitizedRepaired);
+    } catch {
+      throw new Error(`JSON parse error: ${err.message}`);
+    }
   }
 };
 
@@ -285,6 +345,30 @@ const shouldSkipFile = (filePath: string): boolean => {
   if (SKIP_EXTENSIONS.has(ext)) return true;
   const normalized = filePath.replace(/\\/g, '/');
   if (SKIP_PATH_SEGMENTS.some(seg => normalized.includes(seg))) return true;
+  return false;
+};
+
+const shouldSkipForLLM = (filePath: string, content: string): boolean => {
+  const ext = path.extname(filePath).toLowerCase();
+  
+  // Skip data files
+  if (['.json', '.csv', '.lock'].includes(ext)) return true;
+  
+  // Skip style files (Act Mode doesn't modify CSS usually)
+  if (['.css', '.scss', '.sass'].includes(ext)) return true;
+  
+  // Skip huge files
+  if (content.length > 15000) {
+    console.warn(`Skipping large file: ${filePath} (${content.length} chars)`);
+    return true;
+  }
+  
+  // Skip data directories
+  const normalized = filePath.replace(/\\/g, '/');
+  if (normalized.includes('/data/') || 
+      normalized.includes('/dist/') ||
+      normalized.includes('/build/')) return true;
+  
   return false;
 };
 
@@ -1632,7 +1716,10 @@ router.post('/generate', async (req: Request, res: Response): Promise<any> => {
 
           if (change.type !== 'delete') {
             const plannedNewCode = typeof change.newCode === 'string' ? change.newCode.trim() : '';
-            if ((change.type === 'insert_before' || change.type === 'insert_after') && plannedNewCode) {
+            if (shouldSkipForLLM(activePath, fileContent)) {
+              console.log(`⏭️ Skipping LLM execution for ${activePath} (data/style/large file) - using planned new code`);
+              newCode = plannedNewCode;
+            } else if ((change.type === 'insert_before' || change.type === 'insert_after') && plannedNewCode) {
               newCode = plannedNewCode;
               if (change.currentCode && newCode.includes(change.currentCode)) {
                 newCode = newCode.replace(change.currentCode, '').trim();
@@ -1730,7 +1817,7 @@ Current code: ${change.currentCode}`;
       const originalContent = originalContentsMap.get(relPath) || '';
       let finalContent = filesContentMap.get(relPath) || '';
 
-      let validationResult = validateModifiedCode(originalContent, finalContent);
+      let validationResult = validateModifiedCode(originalContent, finalContent, relPath);
       let retries = 0;
 
       // Fix 4: Reduced from 2 retries to 1 — each retry doubles token usage
@@ -1767,7 +1854,7 @@ ${validationResult.modified}`;
         }
 
         finalContent = cleanedRetry;
-        validationResult = validateModifiedCode(originalContent, finalContent);
+        validationResult = validateModifiedCode(originalContent, finalContent, relPath);
       }
 
       if (!validationResult.valid) {

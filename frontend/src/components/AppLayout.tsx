@@ -279,7 +279,7 @@ export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps
                 transition={{ duration: 0.15 }}
                 style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}
               >
-                <ReadmeGenerator onClose={() => setCenterView('viewer')} />
+                <ReadmeGenerator repoUrl={repoUrl} onClose={() => setCenterView('viewer')} />
               </motion.div>
             ) : (
               <motion.div

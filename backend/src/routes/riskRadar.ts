@@ -107,6 +107,55 @@ const jobs = new Map<string, RiskRadarJob>();
 
 // ─── Robust JSON Parser (same pattern as act.ts) ─────────────────────────────
 
+const sanitizeJsonString = (str: string): string => {
+  let inString = false;
+  let isEscaped = false;
+  let result = '';
+
+  for (let i = 0; i < str.length; i++) {
+    const char = str[i];
+
+    if (isEscaped) {
+      result += char;
+      isEscaped = false;
+      continue;
+    }
+
+    if (char === '\\') {
+      isEscaped = true;
+      result += char;
+      continue;
+    }
+
+    if (char === '"') {
+      inString = !inString;
+      result += char;
+      continue;
+    }
+
+    if (inString) {
+      if (char === '\n') {
+        result += '\\n';
+      } else if (char === '\r') {
+        result += '\\r';
+      } else if (char === '\t') {
+        result += '\\t';
+      } else {
+        const code = char.charCodeAt(0);
+        if (code < 32) {
+          // Ignore other control characters
+        } else {
+          result += char;
+        }
+      }
+    } else {
+      result += char;
+    }
+  }
+
+  return result;
+};
+
 const safeParseJSON = (raw: string | null | undefined): any => {
   if (!raw || typeof raw !== 'string') {
     throw new Error('Empty or non-string response from LLM');
@@ -134,17 +183,19 @@ const safeParseJSON = (raw: string | null | undefined): any => {
   if (jsonEnd === -1) throw new Error('No JSON closing bracket found');
 
   const jsonStr = cleaned.slice(jsonStart, jsonEnd + 1);
+  const sanitized = sanitizeJsonString(jsonStr);
 
   try {
-    return JSON.parse(jsonStr);
+    return JSON.parse(sanitized);
   } catch (err: any) {
     // Try to repair common issues: trailing commas, single quotes
     const repaired = jsonStr
       .replace(/,\s*([}\]])/g, '$1')        // trailing commas
       .replace(/'/g, '"')                    // single → double quotes
       .replace(/(\w+):\s*"/g, '"$1": "');   // unquoted keys
+    const sanitizedRepaired = sanitizeJsonString(repaired);
     try {
-      return JSON.parse(repaired);
+      return JSON.parse(sanitizedRepaired);
     } catch {
       throw new Error(`JSON parse error: ${err.message}`);
     }
