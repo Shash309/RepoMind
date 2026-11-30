@@ -46,3 +46,9 @@ next-env.d.ts
 
 # Keep a template if you have one
 !.env.example
+
+# Local databases (hold chat and repo history) and their backups
+*.db
+*.db-shm
+*.db-wal
+db-backup/
