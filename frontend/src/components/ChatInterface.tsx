@@ -2,12 +2,15 @@
 
 import { useState, useRef, useEffect, forwardRef, useImperativeHandle } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { Send, Copy, Check, GitBranch, AlertTriangle, Loader2, Target } from 'lucide-react';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneDark } from 'react-syntax-highlighter/dist/cjs/styles/prism';
 import { ChatMessage } from '../types';
 import { useActMode } from '../hooks/useActMode';
 import { useRiskRadar } from '../hooks/useRiskRadar';
+import { useAuthFetch } from '../hooks/useAuthFetch';
 import ActModeCard from './ActModeCard';
 import DiffViewer from './DiffViewer';
 import RiskRadarCard from './RiskRadarCard';
@@ -43,35 +46,22 @@ const SUGGESTIONS = [
   "What are the key dependencies?",
 ];
 
-// Parse markdown and render code blocks with syntax highlighting
+// Render markdown, with fenced code blocks syntax-highlighted
 function MessageContent({ content, isStreaming }: { content: string; isStreaming?: boolean }) {
-  const parts = content.split(/(```[\s\S]*?```)/g);
-
   return (
-    <div className="prose-dark text-sm leading-relaxed">
-      {parts.map((part, i) => {
-        if (part.startsWith('```')) {
-          const lines = part.slice(3, -3).split('\n');
-          const lang = lines[0].trim() || 'text';
-          const code = lines.slice(1).join('\n');
-          return <CodeBlock key={i} code={code} language={lang} />;
-        }
-        // Render inline code, bold, and regular text
-        const segments = part.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
-        return (
-          <span key={i}>
-            {segments.map((seg, j) => {
-              if (seg.startsWith('`') && seg.endsWith('`')) {
-                return <code key={j} className="px-1.5 py-0.5 rounded text-xs font-mono" style={{ background: 'rgba(124,58,237,0.15)', color: '#a78bfa' }}>{seg.slice(1,-1)}</code>;
-              }
-              if (seg.startsWith('**') && seg.endsWith('**')) {
-                return <strong key={j} className="font-semibold text-white">{seg.slice(2,-2)}</strong>;
-              }
-              return <span key={j}>{seg}</span>;
-            })}
-          </span>
-        );
-      })}
+    <div className="prose-dark text-sm leading-relaxed break-words">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          pre({ children }) {
+            const { className, children: code } = (children as React.ReactElement<{ className?: string; children?: React.ReactNode }>).props;
+            const language = className?.replace('language-', '') || 'text';
+            return <CodeBlock code={String(code ?? '').replace(/\n$/, '')} language={language} />;
+          },
+        }}
+      >
+        {content}
+      </ReactMarkdown>
       {isStreaming && <span className="inline-block w-0.5 h-4 ml-0.5 align-text-bottom animate-blink" style={{ background: '#7c3aed' }} />}
     </div>
   );
@@ -112,6 +102,7 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
           fontFamily: "'JetBrains Mono', monospace",
         }}
         wrapLongLines
+        codeTagProps={{ style: { background: 'transparent', padding: 0, color: 'inherit', fontFamily: "'JetBrains Mono', monospace", whiteSpace: 'pre-wrap' } }}
       >
         {code}
       </SyntaxHighlighter>
@@ -135,6 +126,7 @@ const ChatInterface = forwardRef<ChatInterfaceHandle, ChatInterfaceProps>(functi
 ) {
   const actMode = useActMode();
   const riskRadar = useRiskRadar();
+  const { authFetch, safeFetch } = useAuthFetch();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [localActiveFile, setLocalActiveFile] = useState<string | null>(activeFile || null);
   const [input, setInput] = useState('');
@@ -166,6 +158,30 @@ const ChatInterface = forwardRef<ChatInterfaceHandle, ChatInterfaceProps>(functi
 
   const getTimestamp = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
+  useEffect(() => {
+    if (!repoUrl) return;
+    const loadChatHistory = async () => {
+      try {
+        const { messages: historyMessages } = await safeFetch(
+          `/api/user/chat-history?repoUrl=${encodeURIComponent(repoUrl)}`
+        );
+        if (historyMessages && historyMessages.length > 0) {
+          setMessages(historyMessages.map((m: any) => ({
+            role: m.role,
+            content: m.content,
+            // SQLite stores UTC without a zone marker
+            timestamp: m.created_at ? new Date(m.created_at.replace(' ', 'T') + 'Z').toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : getTimestamp()
+          })));
+        } else {
+          setMessages([]);
+        }
+      } catch (err) {
+        console.error('Failed to load chat history:', err);
+      }
+    };
+    loadChatHistory();
+  }, [repoUrl]);
+
   const sendMessage = async (text: string, skipClassify = false) => {
     if (!text.trim() || isLoading) return;
 
@@ -179,7 +195,10 @@ const ChatInterface = forwardRef<ChatInterfaceHandle, ChatInterfaceProps>(functi
     }
 
     const userMsg: ChatMessage = { role: 'user', content: text, timestamp: getTimestamp() };
-    const newMessages = [...messages, userMsg];
+    // "Ask about this" re-sends a message that is already on screen
+    const last = messages[messages.length - 1];
+    const alreadyShown = skipClassify && last?.role === 'user' && last.content === text;
+    const newMessages = alreadyShown ? messages : [...messages, userMsg];
     setMessages(newMessages);
     setInput('');
     setIsLoading(true);
@@ -190,17 +209,28 @@ const ChatInterface = forwardRef<ChatInterfaceHandle, ChatInterfaceProps>(functi
     console.log('Sending message with activeFile:', localActiveFile);
 
     try {
-      const res = await fetch('/api/chat', {
+      const res = await authFetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           messages: newMessages,
           activeFile: localActiveFile ?? null,
           skipClassification: skipClassify,
+          repoUrl,
         }),
       });
 
-      if (!res.ok) throw new Error('Request failed');
+      if (!res.ok) {
+        let errMsg = 'Request failed';
+        try {
+          const errText = await res.text();
+          const errJson = JSON.parse(errText);
+          errMsg = errJson.error || errJson.message || errMsg;
+        } catch {
+          // ignore
+        }
+        throw new Error(errMsg);
+      }
 
       const contentType = res.headers.get('content-type');
       if (contentType && contentType.includes('application/json')) {
@@ -245,12 +275,12 @@ const ChatInterface = forwardRef<ChatInterfaceHandle, ChatInterfaceProps>(functi
           });
         }
       }
-    } catch {
+    } catch (err: any) {
       setMessages(prev => {
         const updated = [...prev];
         updated[updated.length - 1] = {
           role: 'assistant',
-          content: 'Sorry, I encountered an error. Please try again.',
+          content: `Sorry, I encountered an error: ${err.message || 'Please try again.'}`,
           timestamp: updated[updated.length - 1].timestamp || getTimestamp()
         };
         return updated;
@@ -389,7 +419,7 @@ const ChatInterface = forwardRef<ChatInterfaceHandle, ChatInterfaceProps>(functi
               >
                 <div className="flex flex-col gap-1">
                   {msg.role === 'user' ? (
-                    <p className="text-sm text-white leading-relaxed">{msg.content}</p>
+                    <p className="text-sm text-white leading-relaxed whitespace-pre-wrap">{msg.content}</p>
                   ) : (
                     <MessageContent
                       content={msg.content}
@@ -610,7 +640,7 @@ const ChatInterface = forwardRef<ChatInterfaceHandle, ChatInterfaceProps>(functi
                 else if (parsed.error) errorMessage = parsed.error;
                 if (parsed.actions) errorActions = parsed.actions;
               }
-            } catch (e) {
+            } catch {
               // Not JSON
             }
 

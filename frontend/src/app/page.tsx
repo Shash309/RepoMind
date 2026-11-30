@@ -4,18 +4,20 @@ import { useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
 import dynamic from 'next/dynamic';
 
-import SplashScreen from '../components/SplashScreen';
 import LandingPage from '../components/LandingPage';
 import IngestionLoader, { IngestionStep } from '../components/IngestionLoader';
+import { useAuthFetch } from '../hooks/useAuthFetch';
 
 import { FileNode } from '../types';
 
 // Dynamically import heavy components to avoid SSR issues
 const DynamicAppLayout = dynamic(() => import('../components/AppLayout'), { ssr: false });
+const SplashScreen = dynamic(() => import('../components/SplashScreen'), { ssr: false });
 
 type AppState = 'splash' | 'landing' | 'loading' | 'app';
 
 export default function Home() {
+  const { safeFetch } = useAuthFetch();
   const [appState, setAppState] = useState<AppState>('splash');
   const [fileTree, setFileTree] = useState<FileNode[]>([]);
   const [repoUrl, setRepoUrl] = useState('');
@@ -23,6 +25,7 @@ export default function Home() {
   const [ingestionError, setIngestionError] = useState('');
   const [ingestionDetail, setIngestionDetail] = useState('');
 
+  // Splash → landing (with user context loaded by LandingPage itself)
   const handleSplashComplete = () => {
     setAppState('landing');
   };
@@ -35,17 +38,11 @@ export default function Home() {
     setIngestionDetail('Connecting to GitHub...');
 
     try {
-      const res = await fetch('/api/clone', {
+      const data = await safeFetch('/api/clone', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url }),
       });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to initiate repository clone');
-      }
 
       const jobId = data.jobId;
       if (!jobId) {
@@ -56,11 +53,7 @@ export default function Home() {
       await new Promise<void>((resolve, reject) => {
         const interval = setInterval(async () => {
           try {
-            const pollRes = await fetch(`/api/clone/status/${jobId}`);
-            if (!pollRes.ok) {
-              throw new Error('Failed to poll repository status');
-            }
-            const statusData = await pollRes.json();
+            const statusData = await safeFetch(`/api/clone/status/${jobId}`);
 
             if (statusData.status && statusData.status !== 'complete' && statusData.status !== 'error') {
               setIngestionStep(statusData.status);
@@ -96,6 +89,7 @@ export default function Home() {
     }
   };
 
+  // Return to landing page (not dashboard) when user hits "New Repo"
   const handleReset = () => {
     setAppState('landing');
     setFileTree([]);
@@ -121,6 +115,7 @@ export default function Home() {
           repoUrl={repoUrl}
           error={ingestionError}
           stepDetail={ingestionDetail}
+          onBack={handleReset}
         />
       )}
 
@@ -133,8 +128,4 @@ export default function Home() {
       )}
     </>
   );
-}
-
-function delay(ms: number) {
-  return new Promise(resolve => setTimeout(resolve, ms));
 }

@@ -3,6 +3,7 @@ import path from 'path';
 import git from 'isomorphic-git';
 import http from 'isomorphic-git/http/node';
 import { FileDocument } from '../types';
+import { getRepoName } from '../utils/repoName';
 
 const REPOS_DIR = path.join(process.cwd(), '.repos');
 
@@ -19,11 +20,12 @@ const IGNORED_EXTENSIONS = [
 ];
 
 export async function cloneRepo(repoUrl: string): Promise<string> {
+  const repoName = getRepoName(repoUrl);
+
   if (!fs.existsSync(REPOS_DIR)) {
     fs.mkdirSync(REPOS_DIR, { recursive: true });
   }
 
-  const repoName = repoUrl.split('/').pop()?.replace('.git', '') || 'unknown-repo';
   const cloneDir = path.join(REPOS_DIR, repoName);
 
   if (fs.existsSync(cloneDir)) {

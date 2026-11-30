@@ -9,14 +9,12 @@ const ollama = new OpenAI({
 
 const mistralClient = new OpenAI({
   baseURL: 'https://api.mistral.ai/v1',
-  apiKey: process.env.MISTRAL_API_KEY || '',
+  apiKey: process.env.MISTRAL_API_KEY,
 });
 
 // ─── Mistral startup check ────────────────────────────────────────────────────
 console.log('MISTRAL_API_KEY:', process.env.MISTRAL_API_KEY ? '✅ loaded' : '❌ MISSING');
-if (process.env.MISTRAL_API_KEY) {
-  console.log('Mistral configured with baseURL:', mistralClient.baseURL);
-}
+console.log('Mistral baseURL:', mistralClient.baseURL);
 
 const testMistral = async () => {
   try {
@@ -49,22 +47,13 @@ If you cannot comply, output exactly: {"error": "cannot comply"}
 
 const estimateTokens = (text: string): number => Math.ceil(text.length / 4);
 
-let groqTokensUsedToday = 0;
-let groqTokenResetTime = Date.now() + 24 * 60 * 60 * 1000;
+export const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 
-const trackGroqUsage = (tokensUsed: number): boolean => {
-  if (Date.now() > groqTokenResetTime) {
-    groqTokensUsedToday = 0;
-    groqTokenResetTime = Date.now() + 24 * 60 * 60 * 1000;
-  }
-  groqTokensUsedToday += tokensUsed;
-  
-  if (groqTokensUsedToday > 85000) {
-    console.warn(`⚠️ Groq token usage: ${groqTokensUsedToday}/100000 — approaching daily limit, switching to Ollama proactively`);
-    return true; // signal to skip Groq
-  }
-  return false;
-};
+// gpt-oss spends output tokens on reasoning, which counts against the per-minute limit
+const groqReasoning = () => (GROQ_MODEL.includes('gpt-oss') ? { reasoning_effort: 'low' as const } : {});
+
+// Tokens per minute allowed for GROQ_MODEL; raise via env on a paid tier.
+const GROQ_TPM_LIMIT = parseInt(process.env.GROQ_TPM_LIMIT || '8000', 10);
 
 let groqRateLimitedUntil = 0;
 
@@ -86,19 +75,29 @@ const canUseGroq = (estimatedTokens: number): boolean => {
     groqMinuteResetTime = Date.now() + 60 * 1000;
   }
   
-  // Check both limits
-  if (groqTokensUsedToday > 90000) return false;
-  if (groqTokensThisMinute + estimatedTokens > 10000) {
-    console.warn(`Groq per-minute limit approaching: ${groqTokensThisMinute}/12000 used this minute`);
+  // Daily limits are left to Groq's 429 response (see markGroqRateLimited)
+  if (groqTokensThisMinute + estimatedTokens > GROQ_TPM_LIMIT) {
+    console.warn(`Groq per-minute limit approaching: ${groqTokensThisMinute}/${GROQ_TPM_LIMIT} used this minute`);
     return false;
   }
   
   return true;
 };
 
+// How long until Groq can take this request, or null if it never can or the wait is too long
+const groqWaitMs = (estimatedTokens: number): number | null => {
+  if (estimatedTokens > GROQ_TPM_LIMIT) return null;
+  const now = Date.now();
+  const budgetWait = canUseGroq(estimatedTokens) ? 0 : groqMinuteResetTime - now;
+  const wait = Math.max(budgetWait, groqRateLimitedUntil - now, 0);
+  return wait <= 65_000 ? wait + 500 : null;
+};
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 const trackGroqMinuteUsage = (tokens: number) => {
   groqTokensThisMinute += tokens;
-  console.log(`Groq this minute: ${groqTokensThisMinute}/12000`);
+  console.log(`Groq this minute: ${groqTokensThisMinute}/${GROQ_TPM_LIMIT}`);
 };
 
 export class CombinedProviderError extends Error {
@@ -144,7 +143,7 @@ const validateJSON = (raw: string) => {
   }
 };
 
-export async function askLLMStream(systemPrompt: string, userPrompt: string, res: Response) {
+export async function askLLMStream(systemPrompt: string, userPrompt: string, res: Response): Promise<string> {
   const combinedPrompt = systemPrompt + '\n' + userPrompt;
   const tokens = estimateTokens(combinedPrompt);
   console.log(`Routing streaming prompt: ~${tokens} tokens`);
@@ -189,7 +188,7 @@ export async function askLLMStream(systemPrompt: string, userPrompt: string, res
         fn: () => {
           const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
           return groq.chat.completions.create({
-            model: 'llama-3.3-70b-versatile',
+            model: GROQ_MODEL,
             messages: [
               { role: 'system', content: systemPrompt },
               { role: 'user', content: userPrompt }
@@ -234,6 +233,7 @@ export async function askLLMStream(systemPrompt: string, userPrompt: string, res
       console.log(`[Stream] Attempting stream with ${provider.name}...`);
       responseStream = await provider.fn();
       activeProviderName = provider.name;
+      if (provider.name === 'Groq') trackGroqMinuteUsage(tokens);
       console.log(`[Stream] Success initializing stream with ${provider.name}`);
       break;
     } catch (err: any) {
@@ -248,10 +248,31 @@ export async function askLLMStream(systemPrompt: string, userPrompt: string, res
     }
   }
 
+  const wait = responseStream ? null : groqWaitMs(tokens);
+  if (wait !== null) {
+    console.log(`[Stream] Waiting ${Math.round(wait / 1000)}s for Groq's per-minute limit...`);
+    await sleep(wait);
+    try {
+      responseStream = await new Groq({ apiKey: process.env.GROQ_API_KEY }).chat.completions.create({
+        model: GROQ_MODEL,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        temperature: 0.1,
+        stream: true,
+      });
+      activeProviderName = 'Groq';
+      trackGroqMinuteUsage(tokens);
+    } catch (err: any) {
+      errors.push(err);
+    }
+  }
+
   if (!responseStream) {
     console.error('[Stream] All streaming providers failed:', errors);
     res.status(500).json({ error: 'All streaming providers failed', details: errors.map(e => e.message || e) });
-    return;
+    return '';
   }
 
   const preferredProvider = tokens > 8000 ? 'Mistral' : 'Groq';
@@ -265,6 +286,12 @@ export async function askLLMStream(systemPrompt: string, userPrompt: string, res
 
   let buffer = '';
   let thinkingDone = false;
+  let fullContent = '';
+
+  const writeToRes = (text: string) => {
+    res.write(text);
+    fullContent += text;
+  };
 
   try {
     for await (const chunk of responseStream) {
@@ -272,7 +299,7 @@ export async function askLLMStream(systemPrompt: string, userPrompt: string, res
       if (!text) continue;
 
       if (thinkingDone) {
-        res.write(text);
+        writeToRes(text);
         continue;
       }
 
@@ -282,12 +309,12 @@ export async function askLLMStream(systemPrompt: string, userPrompt: string, res
         const afterThink = buffer.split('</think>').pop() || '';
         const cleaned = afterThink.trim();
         if (cleaned) {
-          res.write(cleaned);
+          writeToRes(cleaned);
         }
         buffer = '';
         thinkingDone = true;
       } else if (!buffer.includes('<think>') && buffer.length > 20) {
-        res.write(buffer);
+        writeToRes(buffer);
         buffer = '';
         thinkingDone = true;
       }
@@ -296,7 +323,7 @@ export async function askLLMStream(systemPrompt: string, userPrompt: string, res
     if (buffer) {
       const cleaned = buffer.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
       if (cleaned) {
-        res.write(cleaned);
+        writeToRes(cleaned);
       }
     }
   } catch (e) {
@@ -304,6 +331,7 @@ export async function askLLMStream(systemPrompt: string, userPrompt: string, res
   } finally {
     res.end();
   }
+  return fullContent;
 }
 
 export interface LLMOptions {
@@ -335,24 +363,29 @@ export async function askGroq(
   }
 
   const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
-  const rawResponse = await groq.chat.completions.create({
-    model: 'llama-3.3-70b-versatile',
+  const request = (strictJson: boolean) => groq.chat.completions.create({
+    model: GROQ_MODEL,
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt }
     ],
     temperature: options.temperature,
-    response_format: options.jsonMode ? { type: 'json_object' } : undefined,
-  }).asResponse();
+    response_format: strictJson ? { type: 'json_object' as const } : undefined,
+    ...groqReasoning(),
+  });
 
-  const remainingHeader = rawResponse.headers.get('x-ratelimit-remaining-tokens');
-  const remaining = parseInt(remainingHeader || '99999');
-  const used = 100000 - remaining; // approximate
+  let response;
+  try {
+    response = await request(options.jsonMode);
+  } catch (err: any) {
+    // Strict JSON mode often rejects replies that quote code; callers parse leniently anyway
+    if (!options.jsonMode || !String(err.message).includes('json_validate_failed')) throw err;
+    console.warn('Groq rejected its own JSON, retrying without strict mode');
+    response = await request(false);
+  }
 
-  trackGroqUsage(used);
-  trackGroqMinuteUsage(estimated);
+  trackGroqMinuteUsage(response.usage?.total_tokens ?? estimated);
 
-  const response = await rawResponse.json() as any;
   const result = response.choices[0]?.message?.content || '';
 
   if (options.expectJSON) {
@@ -445,62 +478,45 @@ export async function askLLM(
   const tokens = estimateTokens(combinedPrompt);
   console.log(`Routing prompt: ~${tokens} tokens`);
 
+  type Provider = { name: string; ask: typeof askGroq };
+  const groq: Provider = { name: 'Groq', ask: askGroq };
+  const ollamaProvider: Provider = { name: 'Ollama', ask: askOllama };
+  const mistral: Provider = { name: 'Mistral', ask: askMistral };
+
+  // Preference order by prompt size. Large prompts exceed Groq's per-minute limit.
+  // askGroq itself throws when Groq is rate limited or out of budget.
+  const providers =
+    tokens > 8000 ? [mistral, ollamaProvider]
+    : tokens > 3000 ? [ollamaProvider, mistral, groq]
+    : [groq, ollamaProvider, mistral];
+
   const errors: any[] = [];
 
-  if (tokens > 8000) {
-    console.log('Large prompt → Mistral directly');
+  for (const provider of providers) {
     try {
-      return await askMistral(systemPrompt, userPrompt, opts);
+      console.log(`Trying ${provider.name}...`);
+      return await provider.ask(systemPrompt, userPrompt, opts);
     } catch (err: any) {
       errors.push(err);
-      console.warn('Mistral failed, trying Ollama', err.message || err);
-      try {
-        return await askOllama(systemPrompt, userPrompt, opts);
-      } catch (ollamaErr: any) {
-        errors.push(ollamaErr);
-        console.error('All LLM providers failed for large prompt', errors);
-        throw new CombinedProviderError('All LLM providers unavailable', errors);
-      }
-    }
-  }
-
-  if (tokens > 3000 || !canUseGroq(tokens)) {
-    console.log('Medium prompt or Groq busy → Ollama → Mistral');
-    try {
-      return await askOllama(systemPrompt, userPrompt, opts);
-    } catch (ollamaErr: any) {
-      errors.push(ollamaErr);
-      try {
-        return await askMistral(systemPrompt, userPrompt, opts);
-      } catch (mistralErr: any) {
-        errors.push(mistralErr);
-        throw new CombinedProviderError('All LLM providers unavailable', errors);
-      }
-    }
-  }
-
-  console.log('Small prompt → Groq');
-  try {
-    return await askGroq(systemPrompt, userPrompt, opts);
-  } catch (err: any) {
-    errors.push(err);
-    if (err.status === 413 || err.status === 429 || err.message === 'GROQ_LIMIT' || err.message === 'GROQ_RATE_LIMITED' || err.statusCode === 429) {
-      if (err.status === 429 || err.statusCode === 429) {
+      console.warn(`${provider.name} failed:`, err.message || err);
+      if (provider.name === 'Groq' && (err.status === 429 || err.statusCode === 429)) {
         const retryAfter = err.headers?.get?.('retry-after') || err.headers?.['retry-after'] || '60';
         markGroqRateLimited(retryAfter);
       }
-      try {
-        return await askOllama(systemPrompt, userPrompt, opts);
-      } catch (ollamaErr: any) {
-        errors.push(ollamaErr);
-        try {
-          return await askMistral(systemPrompt, userPrompt, opts);
-        } catch (mistralErr: any) {
-          errors.push(mistralErr);
-          throw new CombinedProviderError('All LLM providers unavailable', errors);
-        }
-      }
     }
-    throw err;
   }
+
+  const wait = groqWaitMs(tokens);
+  if (wait !== null) {
+    console.log(`Waiting ${Math.round(wait / 1000)}s for Groq's per-minute limit...`);
+    await sleep(wait);
+    try {
+      return await askGroq(systemPrompt, userPrompt, opts);
+    } catch (err: any) {
+      errors.push(err);
+      console.warn('Groq failed after waiting:', err.message || err);
+    }
+  }
+
+  throw new CombinedProviderError('All LLM providers unavailable', errors);
 }

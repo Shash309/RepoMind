@@ -2,16 +2,17 @@ import { Router, Request, Response } from 'express';
 import { askLLMStream } from '../services/llm';
 import { VectorStore } from '../services/vectorStore';
 import { ChatMessage } from '../types';
+import { db } from '../services/db';
 
 const router = Router();
 const normalize = (p: string | null | undefined) => (p ?? '').replace(/\\/g, '/');
 
 router.post('/', async (req: Request, res: Response): Promise<any> => {
   try {
-    const { messages, activeFile, skipClassification }: { messages: ChatMessage[]; activeFile?: string | null; skipClassification?: boolean } = req.body;
+    const { messages, activeFile, skipClassification, repoUrl }: { messages: ChatMessage[]; activeFile?: string | null; skipClassification?: boolean; repoUrl?: string } = req.body;
 
     if (!messages || messages.length === 0) {
-      return res.status(400).send('No messages provided');
+      return res.status(400).json({ error: 'No messages provided' });
     }
 
     const lastMessage = messages[messages.length - 1];
@@ -148,11 +149,24 @@ ${contextBlock}
     let conversationHistory = messages.slice(-5, -1).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`).join('\n\n');
     const userPrompt = `${conversationHistory ? `Conversation History:\n${conversationHistory}\n\n` : ''}User Question: ${augmentedUserMessage}`;
 
-    await askLLMStream(systemPrompt, userPrompt, res);
+    const fullContent = await askLLMStream(systemPrompt, userPrompt, res);
+
+    if (req.userId && repoUrl && fullContent) {
+      try {
+        const stmt = db.prepare(`
+          INSERT INTO chat_messages (user_id, repo_url, role, content)
+          VALUES (?, ?, ?, ?)
+        `);
+        stmt.run(req.userId, repoUrl, 'user', userMessage);
+        stmt.run(req.userId, repoUrl, 'assistant', fullContent);
+      } catch (dbErr) {
+        console.error('[DB] Failed to save chat messages:', dbErr);
+      }
+    }
 
   } catch (error: any) {
     console.error('Chat API Error:', error);
-    res.status(500).send(error.message);
+    res.status(500).json({ error: error.message || 'Chat failed' });
   }
 });
 

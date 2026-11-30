@@ -30,10 +30,6 @@ const C = {
   subtle:       '#374151',
 };
 
-const RISK_COLORS: Record<string, string> = {
-  critical: C.critical, high: C.high, medium: C.medium, low: C.low,
-};
-
 // ─── Loading screen ───────────────────────────────────────────────────────────
 
 function PulseLoader({ steps, currentStage }: { steps: PulseStep[]; currentStage: number }) {

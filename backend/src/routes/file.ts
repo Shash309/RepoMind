@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
+import { getRepoName } from '../utils/repoName';
 
 const router = Router();
 
@@ -9,7 +10,7 @@ router.get('/', (req: Request, res: Response): any => {
   const repoId = req.query.repoId as string;
 
   if (!filePath) {
-    return res.status(400).send('File path is required');
+    return res.status(400).json({ error: 'File path is required' });
   }
 
   try {
@@ -17,7 +18,7 @@ router.get('/', (req: Request, res: Response): any => {
     
     let currentRepoName = '';
     if (repoId) {
-      currentRepoName = repoId.split('/').pop()?.replace('.git', '') || '';
+      currentRepoName = getRepoName(repoId);
     }
 
     if (!currentRepoName && fs.existsSync(reposDir)) {
@@ -28,7 +29,7 @@ router.get('/', (req: Request, res: Response): any => {
     }
 
     if (!currentRepoName) {
-      return res.status(404).send('No repository context found');
+      return res.status(404).json({ error: 'No repository context found' });
     }
 
     const repoBasePath = path.join(reposDir, currentRepoName);
@@ -58,7 +59,8 @@ router.get('/', (req: Request, res: Response): any => {
     res.send(content);
   } catch (error: any) {
     console.error('File API Error:', error);
-    res.status(500).send(error.message);
+    const status = error.name === 'InvalidRepoUrlError' ? 400 : 500;
+    res.status(status).json({ error: error.message || 'Failed to read file' });
   }
 });
 

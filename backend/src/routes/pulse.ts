@@ -2,8 +2,15 @@ import { Router, Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
+import { getRepoName } from '../utils/repoName';
 import { buildFileIndex } from '../services/dependencyAnalyzer';
+import { shouldSkipForLLM } from '../utils/fileFilter';
+import { db } from '../services/db';
+import {
+  isPythonFile, isPythonTestFile, extractPythonFunctions, pythonComplexity,
+  findUnusedPythonFunctions, pythonImports,
+} from '../utils/pythonAnalysis';
 
 const router = Router();
 
@@ -179,9 +186,10 @@ const analyzeComplexity = (fileContents: Record<string, string>): ComplexityResu
   const results: ComplexityHotspot[] = [];
 
   for (const [filePath, content] of Object.entries(fileContents)) {
-    const functions = extractFunctions(content);
+    const python = isPythonFile(filePath);
+    const functions = python ? extractPythonFunctions(content) : extractFunctions(content);
     for (const func of functions) {
-      const score = calculateCyclomaticComplexity(func.body);
+      const score = python ? pythonComplexity(func.body) : calculateCyclomaticComplexity(func.body);
       let level: ComplexityHotspot['level'];
       if (score >= 15) level = 'critical';
       else if (score >= 10) level = 'high';
@@ -295,6 +303,10 @@ const detectDeadCode = (fileContents: Record<string, string>): DeadCodeResult =>
     }
   }
 
+  for (const { name, file } of findUnusedPythonFunctions(fileContents)) {
+    deadFunctions.push({ type: 'unused_function', name, file, reason: 'Defined but never called', severity: 'low' });
+  }
+
   return {
     deadExports: deadExports.slice(0, 20),
     deadFunctions: deadFunctions.slice(0, 20),
@@ -326,7 +338,7 @@ const findCircularDependencies = (fileContents: Record<string, string>): Circula
     while ((m = re.exec(content)) !== null) {
       if (m[1].startsWith('.')) deps.push(resolveDep(filePath, m[1]));
     }
-    graph.set(filePath, deps);
+    graph.set(filePath, isPythonFile(filePath) ? pythonImports(filePath, content, fileContents) : deps);
   }
 
   const cycles: CircularCycle[] = [];
@@ -400,7 +412,7 @@ const findUntouchedFiles = (repoPath: string): UntouchedResult => {
 
   let gitAvailable = false;
   try {
-    execSync('git log -1 --format="%H"', { cwd: repoPath, encoding: 'utf8', stdio: 'pipe' });
+    execFileSync('git', ['log', '-1', '--format=%H'], { cwd: repoPath, encoding: 'utf8', stdio: 'pipe' });
     gitAvailable = true;
   } catch { /* git not available */ }
 
@@ -409,8 +421,10 @@ const findUntouchedFiles = (repoPath: string): UntouchedResult => {
       let lastModifiedMs: number;
 
       if (gitAvailable) {
-        const out = execSync(
-          `git log -1 --format="%ad" --date=unix -- "${filePath}"`,
+        // Filenames come from the cloned repo: pass them as arguments, never through a shell
+        const out = execFileSync(
+          'git',
+          ['--literal-pathspecs', 'log', '-1', '--format=%ad', '--date=unix', '--', filePath],
           { cwd: repoPath, encoding: 'utf8', stdio: 'pipe' }
         ).trim();
         if (!out) continue;
@@ -448,7 +462,8 @@ const findTestCoverageGaps = (fileContents: Record<string, string>): TestGapsRes
 
   for (const [fp, content] of Object.entries(fileContents)) {
     const isTest = fp.includes('.test.') || fp.includes('.spec.') ||
-      fp.includes('__tests__') || fp.includes('/tests/');
+      fp.includes('__tests__') || fp.includes('/tests/') ||
+      (isPythonFile(fp) && isPythonTestFile(fp));
     if (isTest) testFiles[fp] = content;
     else sourceFiles[fp] = content;
   }
@@ -468,16 +483,20 @@ const findTestCoverageGaps = (fileContents: Record<string, string>): TestGapsRes
   let totalExported = 0;
 
   for (const [filePath, content] of Object.entries(sourceFiles)) {
-    const expRe = /export\s+(?:async\s+)?function\s+(\w+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = expRe.exec(content)) !== null) {
+    // Python has no export keyword: public top-level functions play that role
+    const names = isPythonFile(filePath)
+      ? extractPythonFunctions(content)
+          .filter(fn => fn.topLevel && !fn.name.startsWith('_') && fn.name !== 'main')
+          .map(fn => fn.name)
+      : [...content.matchAll(/export\s+(?:async\s+)?function\s+(\w+)/g)].map(m => m[1]);
+    for (const name of names) {
       totalExported++;
-      if (!testedFunctions.has(m[1])) {
+      if (!testedFunctions.has(name)) {
         gaps.push({
           file: filePath,
-          function: m[1],
+          function: name,
           severity: 'medium',
-          suggestion: `Add unit tests for ${m[1]}()`,
+          suggestion: `Add unit tests for ${name}()`,
         });
       }
     }
@@ -525,7 +544,7 @@ const calculateHealthScore = (data: {
 // ─── Main Analysis Runner ─────────────────────────────────────────────────────
 
 function getRepoPath(repoId: string): string {
-  const repoName = repoId.split('/').pop()?.replace('.git', '') || 'unknown-repo';
+  const repoName = getRepoName(repoId);
   const backendPath = path.join(process.cwd(), '.repos', repoName);
   const rootPath = path.join(process.cwd(), '..', '.repos', repoName);
   if (fs.existsSync(backendPath)) return backendPath;
@@ -533,13 +552,26 @@ function getRepoPath(repoId: string): string {
   return backendPath;
 }
 
-const runPulseAnalysis = async (jobId: string, repoId: string) => {
+const runPulseAnalysis = async (jobId: string, repoId: string, userId?: string) => {
   try {
     const repoPath = getRepoPath(repoId);
 
     // Build full file index (higher char limit for complexity analysis)
     const fileIndexMap = buildFileIndex(repoPath, 50000);
-    const fileContents = Object.fromEntries(fileIndexMap);
+    const fileContents: Record<string, string> = {};
+    let skippedCount = 0;
+    let keptCount = 0;
+
+    for (const [filePath, content] of fileIndexMap.entries()) {
+      if (shouldSkipForLLM(filePath)) {
+        skippedCount++;
+      } else {
+        fileContents[filePath] = content;
+        keptCount++;
+      }
+    }
+    console.log(`[Pulse] Filtered file contents: skipped ${skippedCount} files, keeping ${keptCount} files for LLM/Analysis`);
+
     const totalFiles = Object.keys(fileContents).length;
     const totalLines = Object.values(fileContents).reduce(
       (sum, c) => sum + c.split('\n').length, 0
@@ -577,6 +609,24 @@ const runPulseAnalysis = async (jobId: string, repoId: string) => {
     };
 
     updateJob(jobId, { status: 'complete', stepLabel: 'Analysis complete', result });
+
+    if (userId) {
+      try {
+        db.prepare(`
+          INSERT INTO pulse_snapshots (user_id, repo_url, health_score, result)
+          VALUES (?, ?, ?, ?)
+        `).run(
+          userId,
+          repoId,
+          healthScore.score,
+          JSON.stringify(result)
+        );
+        console.log(`[DB] Saved pulse snapshot for user ${userId} and repo ${repoId}`);
+      } catch (dbErr) {
+        console.error('[DB] Failed to save pulse snapshot:', dbErr);
+      }
+    }
+
     console.log(`[Pulse] Analysis complete for job ${jobId} — health: ${healthScore.grade} (${healthScore.score})`);
   } catch (err: any) {
     console.error(`[Pulse] Analysis failed for ${jobId}:`, err.message);
@@ -596,7 +646,7 @@ router.post('/', async (req: Request, res: Response): Promise<any> => {
     const jobId = crypto.randomUUID();
     jobs.set(jobId, { status: 'queued', stage: 0, stepLabel: 'Queued...' });
 
-    runPulseAnalysis(jobId, repoId).catch(err => {
+    runPulseAnalysis(jobId, repoId, req.userId).catch(err => {
       console.error('[Pulse] Background runner crashed:', err);
     });
 
@@ -607,9 +657,13 @@ router.post('/', async (req: Request, res: Response): Promise<any> => {
 });
 
 router.get('/status/:jobId', (req: Request, res: Response): any => {
-  const job = jobs.get(req.params.jobId);
-  if (!job) return res.status(404).json({ error: 'Job not found' });
-  res.json(job);
+  try {
+    const job = jobs.get(req.params.jobId);
+    if (!job) return res.status(404).json({ error: 'Job not found' });
+    res.json(job);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to check status' });
+  }
 });
 
 export default router;

@@ -48,13 +48,8 @@ export default function DependencyGraph({
 }: DependencyGraphProps) {
   const svgRef = useRef<SVGSVGElement>(null);
 
-  // Only render for ≤10 affected files
-  if (!affectedFiles || affectedFiles.length === 0 || affectedFiles.length > 10) {
-    return null;
-  }
-
   useEffect(() => {
-    if (!svgRef.current || !affectedFiles.length) return;
+    if (!svgRef.current || !affectedFiles?.length) return;
 
     const width  = 400;
     const height = 260;
@@ -226,6 +221,11 @@ export default function DependencyGraph({
     return () => { simulation.stop(); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [affectedFiles, targetFile]);
+
+  // Only render for ≤10 affected files
+  if (!affectedFiles || affectedFiles.length === 0 || affectedFiles.length > 10) {
+    return null;
+  }
 
   return (
     <div

@@ -3,6 +3,8 @@
 import { useState, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { GitBranch, FileText, ChevronLeft, ChevronRight, RefreshCw, Sparkles, BarChart2 } from 'lucide-react';
+import { UserButton, useUser } from '@clerk/nextjs';
+
 import FileTree from './FileTree';
 import FileViewer from './FileViewer';
 import ChatInterface, { ChatInterfaceHandle } from './ChatInterface';
@@ -22,6 +24,7 @@ type CenterView = 'viewer' | 'readme' | 'pulse';
 const TOPBAR_HEIGHT = 52;
 
 export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps) {
+  const { user } = useUser();
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [centerView, setCenterView] = useState<CenterView>('viewer');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -146,23 +149,33 @@ export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps
         </div>
 
         {/* Actions */}
-        <button
-          onClick={onReset}
-          style={{
-            display: 'flex', alignItems: 'center', gap: 6,
-            padding: '5px 12px', borderRadius: 8, fontSize: 12,
-            cursor: 'pointer',
-            background: 'transparent',
-            color: '#6b7280',
-            border: '1px solid rgba(255,255,255,0.07)',
-            transition: 'all 0.15s',
-          }}
-          onMouseEnter={e => (e.currentTarget.style.color = '#d1d5db')}
-          onMouseLeave={e => (e.currentTarget.style.color = '#6b7280')}
-        >
-          <RefreshCw style={{ width: 13, height: 13 }} />
-          New Repo
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          {user && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginRight: 4 }}>
+              <span style={{ fontSize: 12, color: '#9ca3af', fontWeight: 500 }}>
+                {user.fullName || user.primaryEmailAddress?.emailAddress}
+              </span>
+              <UserButton />
+            </div>
+          )}
+          <button
+            onClick={onReset}
+            style={{
+              display: 'flex', alignItems: 'center', gap: 6,
+              padding: '5px 12px', borderRadius: 8, fontSize: 12,
+              cursor: 'pointer',
+              background: 'transparent',
+              color: '#6b7280',
+              border: '1px solid rgba(255,255,255,0.07)',
+              transition: 'all 0.15s',
+            }}
+            onMouseEnter={e => (e.currentTarget.style.color = '#d1d5db')}
+            onMouseLeave={e => (e.currentTarget.style.color = '#6b7280')}
+          >
+            <RefreshCw style={{ width: 13, height: 13 }} />
+            New Repo
+          </button>
+        </div>
       </div>
 
       {/* ── PANEL ROW ──────────────────────────────────────────────────── */}
@@ -326,7 +339,12 @@ export default function AppLayout({ fileTree, repoUrl, onReset }: AppLayoutProps
             borderLeft: '1px solid rgba(255,255,255,0.04)',
           }}
         >
-          <ChatInterface ref={chatRef} activeFile={selectedFile} repoUrl={repoUrl} />
+          <ChatInterface
+            ref={chatRef}
+            activeFile={selectedFile}
+            repoUrl={repoUrl}
+            onOpenFile={(path) => { setSelectedFile(path); setCenterView('viewer'); }}
+          />
         </div>
       </div>
     </div>

@@ -25,9 +25,10 @@ interface IngestionLoaderProps {
   repoUrl: string;
   error?: string;
   stepDetail?: string;
+  onBack?: () => void;
 }
 
-export default function IngestionLoader({ currentStep, repoUrl, error, stepDetail }: IngestionLoaderProps) {
+export default function IngestionLoader({ currentStep, repoUrl, error, stepDetail, onBack }: IngestionLoaderProps) {
   const currentIndex = STEP_ORDER.indexOf(currentStep);
 
   return (
@@ -187,6 +188,11 @@ export default function IngestionLoader({ currentStep, repoUrl, error, stepDetai
           >
             <p className="font-semibold mb-1">Error</p>
             <p className="text-red-500/80 text-xs">{error}</p>
+            {onBack && (
+              <button onClick={onBack} className="mt-3 text-xs text-violet-400 hover:text-violet-300 underline">
+                Try another repository
+              </button>
+            )}
           </motion.div>
         )}
       </div>

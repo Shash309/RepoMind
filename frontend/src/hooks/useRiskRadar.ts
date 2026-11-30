@@ -1,4 +1,6 @@
 import { useState, useRef } from 'react';
+import { useAuthFetch } from './useAuthFetch';
+
 
 // ─── Types (mirrored from backend, avoids cross-boundary import) ──────────────
 
@@ -105,6 +107,7 @@ const POLL_INTERVAL_MS = 800;
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 
 export function useRiskRadar() {
+  const { safeFetch } = useAuthFetch();
   const [status, setStatus] = useState<RiskRadarStatus>('idle');
   const [userRequest, setUserRequest] = useState('');
   const [jobId, setJobId] = useState<string | null>(null);
@@ -133,15 +136,7 @@ export function useRiskRadar() {
 
     pollRef.current = setInterval(async () => {
       try {
-        const res = await fetch(`/api/risk-radar/status/${id}`);
-        if (!res.ok) {
-          stopPolling();
-          setStatus('error');
-          setError('Failed to poll analysis status');
-          return;
-        }
-
-        const job = await res.json() as {
+        const job = await safeFetch(`/api/risk-radar/status/${id}`) as {
           status: RiskRadarStatus;
           currentStage: number;
           stageLabel: string;
@@ -168,7 +163,7 @@ export function useRiskRadar() {
           stopPolling();
           setError(job.error || 'Analysis failed');
         }
-      } catch (err) {
+      } catch {
         stopPolling();
         setStatus('error');
         setError('Lost connection to server');
@@ -185,17 +180,11 @@ export function useRiskRadar() {
     setJobId(null);
 
     try {
-      const res = await fetch('/api/risk-radar', {
+      const { jobId: id } = await safeFetch('/api/risk-radar', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userRequest: request, repoId: repoUrl }),
-      });
-
-      if (!res.ok) {
-        throw new Error(await res.text());
-      }
-
-      const { jobId: id } = await res.json() as { jobId: string };
+      }) as { jobId: string };
       setJobId(id);
       pollStatus(id, request);
     } catch (err: any) {

@@ -1,20 +1,12 @@
 /** @type {import('next').NextConfig} */
-const backendUrl =
-  process.env.NEXT_PUBLIC_API_URL ||
-  (process.env.NODE_ENV === 'production'
-    ? '' // In production on Vercel, NEXT_PUBLIC_API_URL MUST be set
-    : 'http://localhost:3001');
-
 const nextConfig = {
+  // Act Mode requests can outlast the default 30s proxy timeout
+  experimental: { proxyTimeout: 300_000 },
   async rewrites() {
-    if (!backendUrl) {
-      // If no backend URL is configured, skip rewrites (API calls will fail with a clear error)
-      return [];
-    }
     return [
       {
         source: '/api/:path*',
-        destination: `${backendUrl}/api/:path*`,
+        destination: 'http://localhost:3001/api/:path*',
       },
     ];
   },

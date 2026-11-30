@@ -5,6 +5,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneDark } from 'react-syntax-highlighter/dist/cjs/styles/prism';
 import { Copy, Check, FileText } from 'lucide-react';
+import { useAuthFetch } from '../hooks/useAuthFetch';
 
 function getLanguage(filename: string): string {
   const ext = filename.split('.').pop()?.toLowerCase() || '';
@@ -23,6 +24,7 @@ interface FileViewerProps {
 }
 
 export default function FileViewer({ filePath, repoUrl }: FileViewerProps) {
+  const { authFetch } = useAuthFetch();
   const [content, setContent] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -35,7 +37,7 @@ export default function FileViewer({ filePath, repoUrl }: FileViewerProps) {
       setError('');
       setContent('');
       try {
-        const res = await fetch(`/api/file?path=${encodeURIComponent(filePath)}&repoId=${encodeURIComponent(repoUrl)}`);
+        const res = await authFetch(`/api/file?path=${encodeURIComponent(filePath)}&repoId=${encodeURIComponent(repoUrl)}`);
         if (!res.ok) throw new Error('File not found or could not be read.');
         const text = await res.text();
         setContent(text);
@@ -136,6 +138,8 @@ export default function FileViewer({ filePath, repoUrl }: FileViewerProps) {
                 minWidth: '2.5rem',
               }}
               wrapLongLines={false}
+              // The theme gives <code> its own background, which paints a box behind each line
+              codeTagProps={{ style: { background: 'transparent', fontFamily: "'JetBrains Mono', monospace" } }}
             >
               {content}
             </SyntaxHighlighter>

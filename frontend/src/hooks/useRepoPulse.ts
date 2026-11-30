@@ -1,4 +1,6 @@
 import { useState, useRef } from 'react';
+import { useAuthFetch } from './useAuthFetch';
+
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -119,6 +121,7 @@ const POLL_INTERVAL_MS = 800;
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 
 export function useRepoPulse() {
+  const { safeFetch } = useAuthFetch();
   const [status, setStatus] = useState<PulseStatus>('idle');
   const [currentStage, setCurrentStage] = useState(0);
   const [result, setResult] = useState<PulseResult | null>(null);
@@ -144,10 +147,7 @@ export function useRepoPulse() {
     stopPolling();
     pollRef.current = setInterval(async () => {
       try {
-        const res = await fetch(`/api/pulse/status/${jobId}`);
-        if (!res.ok) { stopPolling(); setStatus('error'); setError('Poll failed'); return; }
-
-        const job = await res.json() as {
+        const job = await safeFetch(`/api/pulse/status/${jobId}`) as {
           status: string; stage: number; stepLabel: string;
           result?: PulseResult; error?: string;
         };
@@ -180,13 +180,11 @@ export function useRepoPulse() {
     setError(null);
 
     try {
-      const res = await fetch('/api/pulse', {
+      const { jobId } = await safeFetch('/api/pulse', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ repoId: repoUrl }),
-      });
-      if (!res.ok) throw new Error(await res.text());
-      const { jobId } = await res.json() as { jobId: string };
+      }) as { jobId: string };
       pollStatus(jobId);
     } catch (err: any) {
       setStatus('error');

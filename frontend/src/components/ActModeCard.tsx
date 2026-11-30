@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion } from 'framer-motion';
 import { Play, X, AlertTriangle, FileText, Plus, Trash2, Edit2, Check } from 'lucide-react';
-import { ChangePlan, PlanFile } from '../hooks/useActMode';
+import { ChangePlan } from '../hooks/useActMode';
 
 interface ActModeCardProps {
   plan: ChangePlan;
