@@ -1,3 +1,6 @@
+// Where /api requests are forwarded. Read at build time, so redeploy after changing it.
+const apiUrl = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001').replace(/\/+$/, '');
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   // Act Mode requests can outlast the default 30s proxy timeout
@@ -6,7 +9,7 @@ const nextConfig = {
     return [
       {
         source: '/api/:path*',
-        destination: 'http://localhost:3001/api/:path*',
+        destination: `${apiUrl}/api/:path*`,
       },
     ];
   },
