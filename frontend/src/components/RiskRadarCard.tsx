@@ -1,12 +1,12 @@
 'use client';
 
-import { useState, useRef } from 'react';
+import { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   AlertTriangle, ChevronDown, ChevronRight,
-  Copy, Check, Zap, RotateCcw, GitBranch,
+  Copy, Check, Zap,
 } from 'lucide-react';
-import type { RiskRadarResult, AffectedFile, RiskStep } from '../hooks/useRiskRadar';
+import type { RiskRadarResult, AffectedFile } from '../hooks/useRiskRadar';
 import DependencyGraph from './DependencyGraph';
 
 // ─── Props ────────────────────────────────────────────────────────────────────
@@ -146,13 +146,13 @@ function FileRow({
     >
       {/* Header row */}
       <button
-        className="w-full flex items-center justify-between px-3 py-2.5 text-left group"
+        className="w-full flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-2.5 text-left group"
         onClick={() => setExpanded(v => !v)}
       >
-        <div className="flex items-center gap-2 min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           <span className="text-sm flex-shrink-0">{emoji}</span>
           <span
-            className="font-mono text-xs text-gray-300 truncate group-hover:text-white transition-colors"
+            className="font-mono text-xs text-gray-300 break-all group-hover:text-white transition-colors"
             title={file.path}
             onClick={e => { e.stopPropagation(); onOpenFile?.(file.path); }}
           >
@@ -167,7 +167,7 @@ function FileRow({
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2 flex-shrink-0 ml-2">
+        <div className="flex items-center gap-2 flex-shrink-0">
           <span
             className="text-[9px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full"
             style={{ color, background: `${color}22` }}

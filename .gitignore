@@ -35,3 +35,20 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+
+# Environment files
+.env
+.env.local
+.env.development
+.env.production
+.env.test
+
+# Keep a template if you have one
+!.env.example
+
+# Local databases (hold chat and repo history) and their backups
+*.db
+*.db-shm
+*.db-wal
+db-backup/

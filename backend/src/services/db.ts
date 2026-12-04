@@ -34,6 +34,45 @@ db.exec(`
     embeddings TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
+
+  CREATE TABLE IF NOT EXISTS user_repos (
+    id          TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+    user_id     TEXT NOT NULL,
+    repo_url    TEXT NOT NULL,
+    repo_name   TEXT NOT NULL,
+    last_opened DATETIME DEFAULT CURRENT_TIMESTAMP,
+    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, repo_url)
+  );
+
+  CREATE TABLE IF NOT EXISTS chat_messages (
+    id          TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+    user_id     TEXT NOT NULL,
+    repo_url    TEXT NOT NULL,
+    role        TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+    content     TEXT NOT NULL,
+    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS act_history (
+    id            TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+    user_id       TEXT NOT NULL,
+    repo_url      TEXT NOT NULL,
+    request       TEXT NOT NULL,
+    files_changed TEXT,
+    diff          TEXT,
+    rolled_back   INTEGER DEFAULT 0,
+    created_at    DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS pulse_snapshots (
+    id           TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+    user_id      TEXT NOT NULL,
+    repo_url     TEXT NOT NULL,
+    health_score INTEGER NOT NULL,
+    result       TEXT NOT NULL,
+    created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
 `);
 
 export function getCachedEmbeddings(fileHash: string): number[][] | null {

@@ -1,8 +1,12 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
-import { motion } from 'framer-motion';
-import { GitBranch, ArrowRight, Zap, Brain, Search, FileCode } from 'lucide-react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { motion, AnimatePresence } from 'framer-motion';
+import { GitBranch, ArrowRight, Zap, Brain, Search, FileCode, LogOut, Home, ChevronDown } from 'lucide-react';
+import { useUser, useClerk } from '@clerk/nextjs';
+import { useAuthFetch } from '../hooks/useAuthFetch';
 
 const TYPEWRITER_TEXTS = [
   "Ask anything. About any codebase.",
@@ -17,18 +21,217 @@ const FEATURES = [
   { icon: FileCode, title: "Doc Generator", desc: "One-click README and documentation creation" },
 ];
 
+interface SavedRepo {
+  id: string;
+  user_id: string;
+  repo_url: string;
+  repo_name: string;
+  last_opened: string;
+}
+
 interface LandingPageProps {
   onSubmit: (url: string) => void;
 }
 
+// ─── Dropdown Item ────────────────────────────────────────────────────────────
+function DropdownItem({
+  icon,
+  label,
+  onClick,
+  danger = false,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  onClick: () => void;
+  danger?: boolean;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      style={{
+        width: '100%',
+        padding: '8px 12px',
+        background: 'none',
+        border: 'none',
+        borderRadius: 8,
+        color: danger ? '#f87171' : '#d1d5db',
+        fontSize: '0.85rem',
+        cursor: 'pointer',
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        textAlign: 'left',
+        transition: 'background 0.15s',
+      }}
+      onMouseOver={e => {
+        e.currentTarget.style.background = danger
+          ? 'rgba(239,68,68,0.1)'
+          : 'rgba(255,255,255,0.05)';
+      }}
+      onMouseOut={e => {
+        e.currentTarget.style.background = 'none';
+      }}
+    >
+      <span style={{ fontSize: '0.9rem', display: 'flex', alignItems: 'center' }}>{icon}</span>
+      {label}
+    </button>
+  );
+}
+
+// ─── User Menu ────────────────────────────────────────────────────────────────
+function UserMenu() {
+  const { user, isSignedIn } = useUser();
+  const { signOut } = useClerk();
+  const [open, setOpen] = useState(false);
+  const wrapperRef = useRef<HTMLDivElement>(null);
+
+  // Close on outside click
+  useEffect(() => {
+    if (!open) return;
+    const handler = (e: MouseEvent) => {
+      if (wrapperRef.current && !wrapperRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handler);
+    return () => document.removeEventListener('mousedown', handler);
+  }, [open]);
+
+  if (!isSignedIn) return null;
+
+  const displayName =
+    user.firstName ||
+    user.emailAddresses?.[0]?.emailAddress?.split('@')[0] ||
+    'User';
+
+  const initial = displayName[0].toUpperCase();
+
+  return (
+    <div ref={wrapperRef} style={{ position: 'relative' }}>
+      <button
+        onClick={() => setOpen(v => !v)}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          padding: '6px 12px',
+          background: 'rgba(124,58,237,0.08)',
+          border: '1px solid rgba(124,58,237,0.2)',
+          borderRadius: 20,
+          cursor: 'pointer',
+          color: '#f1f5f9',
+          fontSize: '0.85rem',
+          transition: 'all 0.2s',
+        }}
+        onMouseOver={e => {
+          e.currentTarget.style.background = 'rgba(124,58,237,0.15)';
+          e.currentTarget.style.borderColor = 'rgba(124,58,237,0.35)';
+        }}
+        onMouseOut={e => {
+          e.currentTarget.style.background = 'rgba(124,58,237,0.08)';
+          e.currentTarget.style.borderColor = 'rgba(124,58,237,0.2)';
+        }}
+      >
+        {/* Avatar */}
+        {user.imageUrl ? (
+          <img
+            src={user.imageUrl}
+            alt={displayName}
+            style={{ width: 24, height: 24, borderRadius: '50%', objectFit: 'cover' }}
+          />
+        ) : (
+          <div style={{
+            width: 24, height: 24, borderRadius: '50%',
+            background: 'linear-gradient(135deg, #7c3aed, #06b6d4)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            fontSize: '0.7rem', fontWeight: 700, color: 'white', flexShrink: 0,
+          }}>
+            {initial}
+          </div>
+        )}
+        <span style={{ color: '#d1d5db', fontSize: '0.8rem' }}>{displayName}</span>
+        <ChevronDown
+          style={{
+            width: 13, height: 13, color: '#6b7280',
+            transform: open ? 'rotate(180deg)' : 'rotate(0deg)',
+            transition: 'transform 0.2s',
+          }}
+        />
+      </button>
+
+      {/* Dropdown */}
+      <AnimatePresence>
+        {open && (
+          <motion.div
+            initial={{ opacity: 0, y: -8, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -8, scale: 0.96 }}
+            transition={{ duration: 0.15 }}
+            style={{
+              position: 'absolute',
+              top: 'calc(100% + 8px)',
+              right: 0,
+              background: '#0d0d18',
+              border: '1px solid rgba(124,58,237,0.2)',
+              borderRadius: 12,
+              padding: 8,
+              minWidth: 200,
+              zIndex: 1000,
+              boxShadow: '0 8px 32px rgba(0,0,0,0.5)',
+            }}
+          >
+            {/* User info header */}
+            <div style={{
+              padding: '8px 12px',
+              borderBottom: '1px solid rgba(255,255,255,0.06)',
+              marginBottom: 4,
+            }}>
+              <div style={{ color: '#f1f5f9', fontSize: '0.85rem', fontWeight: 600 }}>
+                {user.fullName || displayName}
+              </div>
+              <div style={{ color: '#6b7280', fontSize: '0.75rem', marginTop: 2 }}>
+                {user.emailAddresses?.[0]?.emailAddress}
+              </div>
+            </div>
+
+            <DropdownItem
+              icon={<Home style={{ width: 14, height: 14 }} />}
+              label="Home"
+              onClick={() => setOpen(false)}
+            />
+
+            <div style={{ height: 1, background: 'rgba(255,255,255,0.06)', margin: '4px 0' }} />
+
+            <DropdownItem
+              icon={<LogOut style={{ width: 14, height: 14 }} />}
+              label="Sign Out"
+              onClick={() => {
+                setOpen(false);
+                signOut({ redirectUrl: '/sign-in' });
+              }}
+              danger
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+// ─── Main LandingPage ─────────────────────────────────────────────────────────
 export default function LandingPage({ onSubmit }: LandingPageProps) {
+  const { isLoaded, isSignedIn } = useUser();
+  const router = useRouter();
+  const { safeFetch } = useAuthFetch();
+
   const [url, setUrl] = useState('');
   const [focused, setFocused] = useState(false);
   const [textIndex, setTextIndex] = useState(0);
   const [displayed, setDisplayed] = useState('');
   const [isDeleting, setIsDeleting] = useState(false);
-  const mouseRef = useRef({ x: 0, y: 0 });
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
+  const [savedRepos, setSavedRepos] = useState<SavedRepo[]>([]);
+  const [reposLoaded, setReposLoaded] = useState(false);
 
   // Typewriter effect
   useEffect(() => {
@@ -55,17 +258,47 @@ export default function LandingPage({ onSubmit }: LandingPageProps) {
   // Mouse parallax
   useEffect(() => {
     const handleMouse = (e: MouseEvent) => {
-      mouseRef.current = { x: e.clientX, y: e.clientY };
       setMousePos({ x: e.clientX, y: e.clientY });
     };
     window.addEventListener('mousemove', handleMouse);
     return () => window.removeEventListener('mousemove', handleMouse);
   }, []);
 
+  // Load saved repos when signed in
+  useEffect(() => {
+    if (!isSignedIn) {
+      setSavedRepos([]);
+      setReposLoaded(false);
+      return;
+    }
+    safeFetch('/api/user/repos')
+      .then(data => {
+        setSavedRepos(data.repos || []);
+        setReposLoaded(true);
+      })
+      .catch(() => setReposLoaded(true));
+  }, [isSignedIn]);
+
+  // The API rejects signed-out requests, so send visitors to sign in first
+  const submitRepo = (repoUrl: string) => {
+    if (!isLoaded) return;
+    if (!isSignedIn) {
+      router.push('/sign-in');
+      return;
+    }
+    onSubmit(repoUrl);
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!url.trim()) return;
-    onSubmit(url.trim());
+    submitRepo(url.trim());
+  };
+
+  // Click a recent repo chip: fill URL and immediately submit
+  const handleRepoChipClick = (repoUrl: string) => {
+    setUrl(repoUrl);
+    submitRepo(repoUrl);
   };
 
   return (
@@ -116,13 +349,15 @@ export default function LandingPage({ onSubmit }: LandingPageProps) {
       {/* Scanline */}
       <div className="scanline" />
 
-      {/* Header nav */}
+      {/* ── Header nav ──────────────────────────────────────────────────── */}
       <motion.nav
         className="absolute top-0 left-0 right-0 p-6 flex items-center justify-between"
         initial={{ opacity: 0, y: -20 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.5, delay: 0.2 }}
+        style={{ zIndex: 10 }}
       >
+        {/* Logo */}
         <div className="flex items-center gap-3">
           <div className="w-8 h-8 rounded-lg flex items-center justify-center"
             style={{
@@ -134,10 +369,22 @@ export default function LandingPage({ onSubmit }: LandingPageProps) {
           </div>
           <span className="font-bold text-white text-lg tracking-tight">RepoMind</span>
         </div>
-        <div className="text-xs font-mono text-gray-600 hidden sm:block">v1.0.0 · AI-powered</div>
+
+        {/* Right side: version label or user menu */}
+        <div className="flex items-center gap-4">
+          {!isSignedIn && (
+            <span className="text-xs font-mono text-gray-600 hidden sm:block">v1.0.0 · AI-powered</span>
+          )}
+          {isLoaded && !isSignedIn && (
+            <Link href="/sign-in" className="text-sm font-medium text-violet-400 hover:text-violet-300">
+              Sign in
+            </Link>
+          )}
+          <UserMenu />
+        </div>
       </motion.nav>
 
-      {/* Hero content */}
+      {/* ── Hero content ────────────────────────────────────────────────── */}
       <div className="relative z-10 text-center px-4 max-w-3xl mx-auto">
         {/* Badge */}
         <motion.div
@@ -187,7 +434,7 @@ export default function LandingPage({ onSubmit }: LandingPageProps) {
           have a conversation with the entire codebase using AI.
         </motion.p>
 
-        {/* URL Input */}
+        {/* ── URL Input ─────────────────────────────────────────────────── */}
         <motion.form
           onSubmit={handleSubmit}
           initial={{ opacity: 0, y: 20 }}
@@ -236,7 +483,80 @@ export default function LandingPage({ onSubmit }: LandingPageProps) {
           </motion.button>
         </motion.form>
 
-        {/* Example repos */}
+        {/* ── Recent Repos (signed in only) ─────────────────────────────── */}
+        <AnimatePresence>
+          {isSignedIn && reposLoaded && savedRepos.length > 0 && (
+            <motion.div
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 10 }}
+              transition={{ delay: 0.1, duration: 0.4 }}
+              style={{
+                marginTop: 28,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 12,
+              }}
+            >
+              <p style={{
+                color: '#4b5563',
+                fontSize: '0.72rem',
+                textTransform: 'uppercase',
+                letterSpacing: '0.1em',
+                fontWeight: 600,
+              }}>
+                Recent Repositories
+              </p>
+
+              <div style={{
+                display: 'flex',
+                gap: 8,
+                flexWrap: 'wrap',
+                justifyContent: 'center',
+                maxWidth: 580,
+              }}>
+                {savedRepos.slice(0, 6).map(repo => (
+                  <motion.button
+                    key={repo.id}
+                    onClick={() => handleRepoChipClick(repo.repo_url)}
+                    whileHover={{ scale: 1.04 }}
+                    whileTap={{ scale: 0.97 }}
+                    style={{
+                      padding: '7px 14px',
+                      background: 'rgba(124,58,237,0.08)',
+                      border: '1px solid rgba(124,58,237,0.22)',
+                      borderRadius: 20,
+                      color: '#a78bfa',
+                      fontSize: '0.78rem',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      fontFamily: 'monospace',
+                      transition: 'all 0.2s',
+                    }}
+                    onMouseOver={e => {
+                      e.currentTarget.style.background = 'rgba(124,58,237,0.18)';
+                      e.currentTarget.style.borderColor = 'rgba(124,58,237,0.45)';
+                      e.currentTarget.style.boxShadow = '0 0 12px rgba(124,58,237,0.2)';
+                    }}
+                    onMouseOut={e => {
+                      e.currentTarget.style.background = 'rgba(124,58,237,0.08)';
+                      e.currentTarget.style.borderColor = 'rgba(124,58,237,0.22)';
+                      e.currentTarget.style.boxShadow = 'none';
+                    }}
+                  >
+                    <span>⚡</span>
+                    {repo.repo_name}
+                  </motion.button>
+                ))}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* ── Example repos (try chips) ─────────────────────────────────── */}
         <motion.div
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
@@ -256,7 +576,7 @@ export default function LandingPage({ onSubmit }: LandingPageProps) {
         </motion.div>
       </div>
 
-      {/* Feature cards */}
+      {/* ── Feature cards ────────────────────────────────────────────────── */}
       <motion.div
         initial={{ opacity: 0, y: 40 }}
         animate={{ opacity: 1, y: 0 }}

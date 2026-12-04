@@ -4,6 +4,9 @@ import path from 'path';
 import { askLLM, CombinedProviderError } from '../services/llm';
 import { VectorStore } from '../services/vectorStore';
 import * as diff from 'diff';
+import { shouldSkipForLLM, MAX_FILE_SIZE_FOR_LLM } from '../utils/fileFilter';
+import { db } from '../services/db';
+import { getRepoName } from '../utils/repoName';
 
 const getProviderErrorMessage = (errors: any[]) => {
   const hasRateLimit = errors.some(e => 
@@ -24,6 +27,13 @@ const getProviderErrorMessage = (errors: any[]) => {
     };
   }
   
+  if (errors.some(e => /json_validate_failed|context_length|too large/i.test(e.message || ''))) {
+    return {
+      title: 'Request too large for the AI model',
+      message: 'Try a smaller change, such as one function at a time.',
+    };
+  }
+
   return {
     title: 'All AI providers unavailable',
     message: 'Please try again in a moment.',
@@ -36,7 +46,7 @@ const getProviderErrorMessage = (errors: any[]) => {
 const estimateTokens = (text: string): number => Math.ceil(text.length / 4);
 
 // LLM response cache — keyed by prompt fingerprint, 5-minute TTL
-const llmCache = new Map<string, string>();
+export const llmCache = new Map<string, string>();
 
 const getCacheKey = (sys: string, usr: string): string =>
   (sys + usr).slice(0, 500) + '|' + (sys + usr).slice(-500);
@@ -48,42 +58,78 @@ const askLLMWithCache = async (
 ): Promise<string> => {
   const key = getCacheKey(systemPrompt, userPrompt);
 
-  // Force refresh (e.g. when user clicks Retry) — evict stale entry immediately
+  // Force refresh clears cache for this key
   if (options.forceRefresh) {
     llmCache.delete(key);
-    console.log('🔄 Cache cleared for forceRefresh');
+    console.log('🗑️ Cache cleared for retry');
   }
 
+  // Check cache — but validate before returning
   if (llmCache.has(key)) {
     const cached = llmCache.get(key)!;
-    // Only return cache if it contains a valid, non-error response
-    if (
+
+    // Validate cached response is actually useful
+    const isValidCache = (
       cached &&
       typeof cached === 'string' &&
-      cached.length > 10 &&
+      cached.trim().length > 20 &&
       !cached.toLowerCase().startsWith('error') &&
-      !cached.includes('"error"')
-    ) {
-      console.log('⚡ LLM cache hit — valid response');
+      !cached.includes('"error"') &&
+      !cached.includes('undefined') &&
+      // Must look like JSON if we expect JSON
+      (options.expectJSON ? (
+        cached.includes('{') || cached.includes('[')
+      ) : true)
+    );
+
+    if (isValidCache) {
+      console.log(`✅ Cache hit (${cached.length} chars)`);
       return cached;
     } else {
-      // Cached value looks like an error — evict and fall through to fresh call
-      console.warn('⚠️ Cache had invalid/error response — clearing and retrying');
+      console.warn(
+        '⚠️ Cache had invalid/error response — ' +
+        'clearing and making fresh call'
+      );
       llmCache.delete(key);
     }
   }
 
+  // Make fresh LLM call
+  console.log('🔄 Fresh LLM call (cache bypassed)');
   try {
     const result = await askLLM(systemPrompt, userPrompt, options);
-    // Only cache successful, non-trivial responses
-    if (result && result.length > 10) {
+
+    // Only cache if result is valid
+    const isValidResult = (
+      result &&
+      typeof result === 'string' &&
+      result.trim().length > 20 &&
+      !result.toLowerCase().startsWith('error') &&
+      !result.includes('"error"') &&
+      !result.includes('undefined') &&
+      (options.expectJSON ? (
+        result.includes('{') || result.includes('[')
+      ) : true)
+    );
+
+    if (isValidResult) {
       llmCache.set(key, result);
-      setTimeout(() => llmCache.delete(key), 5 * 60 * 1000);
+      // Auto-expire after 5 minutes
+      setTimeout(() => {
+        llmCache.delete(key);
+        console.log('Cache expired for key');
+      }, 5 * 60 * 1000);
+      console.log(`Cached response (${result.length} chars)`);
+    } else {
+      console.warn('Result invalid — not caching');
     }
+
     return result;
-  } catch (err) {
-    // Never cache errors
+
+  } catch (err: any) {
+    // Never cache errors — always delete on failure
     llmCache.delete(key);
+    console.error('LLM call failed — cache cleared:', err.message);
     throw err;
   }
 };
@@ -156,7 +202,7 @@ const extractFunctionForLLM = (fileContent: string, funcName: string): string =>
     line.includes(`${funcName}(`)
   );
 
-  if (startIdx === -1) return fileContent; // fallback to full file
+  if (startIdx === -1) return trimFileContent(fileContent); // fallback to trimmed file
 
   // Brace-counting to find end of function body
   let depth = 0, started = false, endIdx = startIdx;
@@ -171,6 +217,29 @@ const extractFunctionForLLM = (fileContent: string, funcName: string): string =>
   const contextStart = Math.max(0, startIdx - 5);
   const contextEnd = Math.min(lines.length - 1, endIdx + 5);
   return lines.slice(contextStart, contextEnd + 1).join('\n');
+};
+
+// Brace counting and JS heuristics only make sense for some languages
+const isPython = (filePath = '') => /\.py$/i.test(filePath);
+const isJsLike = (filePath = '') => !filePath || /\.[cm]?[jt]sx?$/i.test(filePath);
+const isBraceLanguage = (filePath = '') => !filePath || isJsLike(filePath) || /\.(java|c|cpp|h|cs|go|rs|php|css)$/i.test(filePath);
+
+// Trim blank lines around generated code without losing the first line's indentation
+const trimBlankLines = (code: string) => code.replace(/^(?:[ \t]*\r?\n)+/, '').trimEnd();
+
+/** Last line of the indented block that starts at lines[start]. */
+const findIndentedBlockEnd = (lines: string[], start: number): number => {
+  const indentOf = (line: string) => line.length - line.trimStart().length;
+  let i = start;
+  // Skip a signature that spans several lines
+  while (i < lines.length - 1 && !/:\s*(#.*)?$/.test(lines[i])) i++;
+  let end = i;
+  for (i = i + 1; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    if (indentOf(lines[i]) <= indentOf(lines[start])) break;
+    end = i;
+  }
+  return end;
 };
 
 const router = Router();
@@ -312,7 +381,7 @@ const safeParseJSON = (raw: string | null | undefined): any => {
 };
 
 function getRepoPath(repoId: string): string {
-  const repoName = repoId.split('/').pop()?.replace('.git', '') || 'unknown-repo';
+  const repoName = getRepoName(repoId);
   return path.join(process.cwd(), '.repos', repoName);
 }
 
@@ -320,56 +389,16 @@ function getRepoPath(repoId: string): string {
 
 // ─── File-load Guards ──────────────────────────────────────────────────────
 
-/** Max chars to load per file — ~3 750 tokens. Anything larger is skipped. */
-const MAX_FILE_SIZE_FOR_LLM = 15_000;
+const trimFileContent = (content: string): string => {
+  if (content.length <= MAX_FILE_SIZE_FOR_LLM) return content;
 
-/** Extensions that are never source code — skip them entirely. */
-const SKIP_EXTENSIONS = new Set([
-  '.json', '.csv', '.lock', '.log',
-  '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.ico',
-  '.woff', '.woff2', '.ttf', '.eot', '.otf',
-  '.mp4', '.mp3', '.wav', '.ogg',
-  '.zip', '.gz', '.tar', '.rar',
-  '.pdf', '.docx', '.xlsx',
-]);
+  const keepStart = Math.floor(MAX_FILE_SIZE_FOR_LLM * 0.7);
+  const keepEnd = Math.floor(MAX_FILE_SIZE_FOR_LLM * 0.3);
 
-/** Path segments that indicate non-source directories. */
-const SKIP_PATH_SEGMENTS = [
-  '/data/', '/dist/', '/build/',
-  '/.next/', '/node_modules/',
-  'package-lock', 'yarn.lock', 'pnpm-lock',
-];
+  const startContent = content.slice(0, keepStart);
+  const endContent = content.slice(content.length - keepEnd);
 
-const shouldSkipFile = (filePath: string): boolean => {
-  const ext = path.extname(filePath).toLowerCase();
-  if (SKIP_EXTENSIONS.has(ext)) return true;
-  const normalized = filePath.replace(/\\/g, '/');
-  if (SKIP_PATH_SEGMENTS.some(seg => normalized.includes(seg))) return true;
-  return false;
-};
-
-const shouldSkipForLLM = (filePath: string, content: string): boolean => {
-  const ext = path.extname(filePath).toLowerCase();
-  
-  // Skip data files
-  if (['.json', '.csv', '.lock'].includes(ext)) return true;
-  
-  // Skip style files (Act Mode doesn't modify CSS usually)
-  if (['.css', '.scss', '.sass'].includes(ext)) return true;
-  
-  // Skip huge files
-  if (content.length > 15000) {
-    console.warn(`Skipping large file: ${filePath} (${content.length} chars)`);
-    return true;
-  }
-  
-  // Skip data directories
-  const normalized = filePath.replace(/\\/g, '/');
-  if (normalized.includes('/data/') || 
-      normalized.includes('/dist/') ||
-      normalized.includes('/build/')) return true;
-  
-  return false;
+  return `${startContent}\n\n... [TRUNCATED ${content.length - keepStart - keepEnd} CHARACTERS FOR LLM CONTEXT] ...\n\n${endContent}`;
 };
 
 const loadFileForLLM = (fullPath: string): string | null => {
@@ -411,7 +440,7 @@ function getAllRepositoryFiles(repoPath: string): Map<string, string> {
         const relPath = path.relative(repoPath, fullPath).replace(/\\/g, '/');
 
         // Skip data / asset paths before even reading the file
-        if (shouldSkipFile(relPath)) {
+        if (shouldSkipForLLM(relPath)) {
           console.log(`⏭️  Skipping file by path rule: ${relPath}`);
           continue;
         }
@@ -636,12 +665,16 @@ const applyFunctionLevelReplacement = async (
   if (funcStartIdx === -1) return fileContent;
   
   let depth = 0, started = false, funcEndIdx = funcStartIdx;
-  for (let i = funcStartIdx; i < lines.length; i++) {
-    for (const char of lines[i]) {
-      if (char === '{') { depth++; started = true; }
-      if (char === '}') depth--;
+  if (/^\s*(async\s+)?def\s/.test(lines[funcStartIdx])) {
+    funcEndIdx = findIndentedBlockEnd(lines, funcStartIdx);
+  } else {
+    for (let i = funcStartIdx; i < lines.length; i++) {
+      for (const char of lines[i]) {
+        if (char === '{') { depth++; started = true; }
+        if (char === '}') depth--;
+      }
+      if (started && depth === 0) { funcEndIdx = i; break; }
     }
-    if (started && depth === 0) { funcEndIdx = i; break; }
   }
   
   const originalFunc = lines
@@ -888,7 +921,19 @@ export const applySurgicalChange = async (fileContent: string, change: any): Pro
   if (change.currentCode && fileContent.includes(change.currentCode)) {
     console.log('✅ Exact match found');
     if (change.type === 'replace') {
-      return fileContent.replace(change.currentCode, change.newCode);
+      const indent = change.currentCode.match(/^[ \t]*/)[0];
+      const newCode = indent && !/^[ \t]/.test(change.newCode) ? indent + change.newCode : change.newCode;
+      return fileContent.replace(change.currentCode, () => newCode);
+    } else if (!isBraceLanguage(change.filePath) && change.type === 'insert_after') {
+      let anchorEnd = fileContent.indexOf(change.currentCode) + change.currentCode.trimEnd().length;
+      // A docstring only counts directly under the signature, whatever the anchor covers
+      const signature = /^\s*(?:async\s+)?(?:def|class)\s[\s\S]*?:[ \t]*(?=\r?\n)/.exec(change.currentCode);
+      if (isPython(change.filePath) && signature && /^\s*(?:"""|''')/.test(change.newCode)) {
+        anchorEnd = fileContent.indexOf(change.currentCode) + signature[0].length;
+      }
+      const lineEnd = fileContent.indexOf('\n', anchorEnd);
+      const at = lineEnd === -1 ? fileContent.length : lineEnd;
+      return fileContent.slice(0, at) + '\n' + change.newCode + fileContent.slice(at);
     } else if (change.type === 'insert_after') {
       const idx = fileContent.indexOf(change.currentCode);
       const endOfBlock = findEndOfBlock(fileContent, idx);
@@ -947,7 +992,8 @@ const isTestFile = (filePath: string): boolean =>
   filePath.includes('.test.') ||
   filePath.includes('.spec.') ||
   filePath.includes('__tests__') ||
-  filePath.includes('/tests/');
+  filePath.includes('/tests/') ||
+  filePath.includes('\\tests\\');
 
 export const validateModifiedCode = (original: string, modified: string, filePath = '') => {
   const issues: string[] = [];
@@ -963,7 +1009,7 @@ export const validateModifiedCode = (original: string, modified: string, filePat
   
   const openBraces = (modified.match(/\{/g) || []).length;
   const closeBraces = (modified.match(/\}/g) || []).length;
-  if (Math.abs(openBraces - closeBraces) > 2) {
+  if (isBraceLanguage(filePath) && Math.abs(openBraces - closeBraces) > 2) {
     issues.push(
       `Brace mismatch: ${openBraces} open vs ${closeBraces} close`
     );
@@ -1006,38 +1052,65 @@ export const validateModifiedCode = (original: string, modified: string, filePat
     // Common parameter names
     'random', 'callback', 'resolve', 'reject', 'next',
     'err', 'done', 'fn', 'handler',
-    // Node.js assert methods (called as assert.X — dot stripped by regex below)
+    
+    // Node.js assert methods (called as assert.X but validator strips the object prefix)
     'equal', 'deepEqual', 'notEqual', 'notDeepEqual',
     'strictEqual', 'deepStrictEqual', 'notStrictEqual', 'notDeepStrictEqual',
     'ok', 'fail', 'throws', 'doesNotThrow', 'rejects', 'doesNotReject',
     'ifError', 'match', 'doesNotMatch',
-    // JSON methods
+    
+    // JSON
     'stringify', 'parse',
+    
     // Array methods
     'forEach', 'map', 'filter', 'reduce', 'reduceRight', 'find',
     'findIndex', 'findLast', 'findLastIndex', 'some', 'every',
     'includes', 'slice', 'splice', 'push', 'pop', 'shift', 'unshift',
     'sort', 'reverse', 'flat', 'flatMap', 'join', 'indexOf', 'lastIndexOf',
-    'fill', 'copyWithin', 'at', 'concat',
+    'fill', 'copyWithin', 'at', 'concat', 'entries', 'keys', 'values',
+    
     // Object methods
     'keys', 'values', 'entries', 'assign', 'freeze', 'seal',
     'create', 'defineProperty', 'defineProperties', 'getPrototypeOf',
     'hasOwnProperty', 'hasOwn', 'fromEntries', 'getOwnPropertyNames',
+    
     // String methods
     'split', 'trim', 'trimStart', 'trimEnd', 'replace', 'replaceAll',
     'includes', 'startsWith', 'endsWith', 'slice', 'substring', 'substr',
     'toLowerCase', 'toUpperCase', 'padStart', 'padEnd', 'repeat',
     'charAt', 'charCodeAt', 'indexOf', 'lastIndexOf', 'search', 'matchAll',
-    // Promise / async methods
-    'then', 'catch', 'finally', 'all', 'allSettled', 'any', 'race',
+    
+    // Promise/async
+    'then', 'catch', 'finally', 'resolve', 'reject', 'all', 'race',
+    'allSettled', 'any',
+    
     // Console
     'log', 'warn', 'error', 'info', 'debug', 'trace', 'dir', 'table',
-    // Test runner (Jest / Mocha / Node test)
-    'test', 'describe', 'it', 'beforeEach', 'afterEach',
-    'before', 'after', 'beforeAll', 'afterAll',
-    'expect', 'toBe', 'toEqual', 'toStrictEqual', 'toThrow',
+    'time', 'timeEnd', 'group',
+    
+    // Test runners
+    'test', 'describe', 'it', 'expect',
+    'beforeEach', 'afterEach', 'before', 'after',
+    'beforeAll', 'afterAll', 'toBe', 'toEqual',
+    'toStrictEqual', 'toContain', 'toThrow',
     'toHaveBeenCalled', 'toHaveBeenCalledWith', 'toMatchObject',
     'not', 'resolves', 'rejects',
+    
+    // Math
+    'floor', 'ceil', 'round', 'abs', 'max',
+    'min', 'random', 'sqrt', 'pow', 'sign',
+    
+    // DOM/Browser (for frontend files)
+    'getElementById', 'querySelector',
+    'querySelectorAll', 'addEventListener',
+    'removeEventListener', 'getAttribute',
+    'setAttribute', 'appendChild', 'removeChild',
+    'createElement', 'classList', 'style',
+    
+    // Node.js built-ins
+    'readFileSync', 'writeFileSync', 'existsSync',
+    'mkdirSync', 'statSync', 'readdirSync',
+    'execSync', 'spawn',
   ]);
 
   // Extract all globally known names to whitelist
@@ -1061,7 +1134,7 @@ export const validateModifiedCode = (original: string, modified: string, filePat
 
   // Skip orphan check entirely for test files — assert chains, describe blocks,
   // and mock patterns cause too many false positives.
-  if (!isTestFile(filePath)) {
+  if (isJsLike(filePath) && !isTestFile(filePath)) {
     // Extract function calls, but EXCLUDE method calls (object.method())
     // by requiring the match is NOT preceded by a dot or word char.
     const functionCalls = [
@@ -1073,8 +1146,8 @@ export const validateModifiedCode = (original: string, modified: string, filePat
       .filter(name => {
         if (globallyKnown.has(name)) return false;
         // Double-check: if it only ever appears as a method call, skip it
-        const asMethod = new RegExp(`\.${name}\\s*\\(`);
-        const asStandalone = new RegExp(`(?<![.\\w])\\b${name}\\s*\\(`);
+        const asMethod = new RegExp(`\\.${name}\\s*\\(`);
+        const asStandalone = new RegExp(`(?<![.\\w])\\b${name}\\s*\\(`, 'g');
         if (asMethod.test(modified) && !asStandalone.test(modified)) return false;
         return true;
       });
@@ -1153,7 +1226,14 @@ function getEnclosingFunction(content: string | null, startLine: number): string
 // 1. Generate change plan
 router.post('/plan', async (req: Request, res: Response): Promise<any> => {
   try {
-    const { userRequest, repoId } = req.body;
+    const { userRequest, repoId, forceRefresh } = req.body;
+    
+    console.log('=== ACT MODE REQUEST ===');
+    console.log('Request:', userRequest?.slice(0, 60));
+    console.log('Force refresh:', forceRefresh ?? false);
+    console.log('Cache size:', llmCache.size, 'entries');
+    console.log('========================');
+
     if (!userRequest || !repoId) {
       return res.status(400).json({ error: 'userRequest and repoId are required' });
     }
@@ -1192,22 +1272,25 @@ router.post('/plan', async (req: Request, res: Response): Promise<any> => {
 
     for (const filePath of affectedFiles) {
       const relNorm = normalizeFilePath(filePath);
-
-      // Skip data/asset files before reading
-      if (shouldSkipFile(relNorm)) {
-        console.log(`⏭️  Skipping data/asset file for LOCATE: ${relNorm}`);
-        continue;
-      }
-
       const fullPath = path.join(repoPath, relNorm);
-      if (fs.existsSync(fullPath)) {
-        const content = loadFileForLLM(fullPath);
-        if (content !== null) {
-          fileContents[filePath] = content;
-          console.log('Loaded actual content for:', filePath, content.length, 'chars');
-        }
+      if (!fs.existsSync(fullPath)) continue;
+
+      try {
+        const content = fs.readFileSync(fullPath, 'utf8');
+
+        // Skip files that should not be sent to LLM
+        if (shouldSkipForLLM(filePath, content)) continue;
+
+        fileContents[filePath] = content;
+        console.log(`Loaded for LLM: ${filePath} (${content.length} chars)`);
+      } catch (err) {
+        console.error(`Failed to read file ${filePath}:`, err);
       }
     }
+
+    console.log(
+      `Files loaded for LLM: ${Object.keys(fileContents).length} (filtered from ${affectedFiles.length} total)`
+    );
 
     const patternLocations: any[] = [];
     
@@ -1324,7 +1407,7 @@ User Request: ${userRequest}`;
       console.log(`LOCATE stage (reduced): ~${locateTokenEstimate} tokens`);
     }
 
-    const forceRefresh = (req.body as any).forceRefresh || false;
+
     const locationResultText = await askLLMWithCache(locationSystemPrompt, locationUserPrompt, { jsonMode: true, temperature: 0.1, expectJSON: true, forceRefresh });
 
     let aiAnalysis: any = { locations: [], dependencies: [], conflictingLogic: [], newFunctionsNeeded: [] };
@@ -1440,6 +1523,12 @@ The currentCode must be long enough to be UNIQUE in the file.
 Copy at minimum 3-5 lines of actual code.
 If in doubt, copy more — never less.
 
+PLACEMENT AND INDENTATION:
+- insert_after puts newCode directly after the LAST line of currentCode
+- newCode must use the exact leading whitespace the file needs at that spot
+- To add a docstring or a first statement to a function, anchor on the
+  signature line only and use insert_after
+
 Before finalizing the plan, ask yourself:
 1. Does this change require NEW helper functions?
    If yes — add them as insert_after change items
@@ -1485,13 +1574,21 @@ Return plan as JSON matching this format:
     ));
     const relevantFileContents: Record<string, string> = {};
     for (const fp of locatedFilePaths) {
+      let content = '';
       if (fileContents[fp]) {
-        relevantFileContents[fp] = fileContents[fp]; // reuse already-loaded content
+        content = fileContents[fp];
       } else {
         const fullPathFp = path.join(repoPath, normalizeFilePath(fp));
         if (fs.existsSync(fullPathFp)) {
-          relevantFileContents[fp] = fs.readFileSync(fullPathFp, 'utf8');
+          content = fs.readFileSync(fullPathFp, 'utf8');
         }
+      }
+      if (content) {
+        if (shouldSkipForLLM(fp, '')) {
+          console.log(`Skipping target file ${fp} in planning because it matches skip patterns (excluding size).`);
+          continue;
+        }
+        relevantFileContents[fp] = trimFileContent(content);
       }
     }
     const relevantContentBlock = Object.entries(relevantFileContents)
@@ -1613,6 +1710,20 @@ router.post('/generate', async (req: Request, res: Response): Promise<any> => {
       const targetPath = file.path.replace(/\\/g, '/');
       const fileChanges = file.changes || [];
 
+      // Ensure target file is loaded, even if skipped during getAllRepositoryFiles (e.g. if it was large)
+      if (!filesContentMap.has(targetPath)) {
+        const fullPath = path.join(repoPath, targetPath);
+        if (fs.existsSync(fullPath)) {
+          try {
+            const content = fs.readFileSync(fullPath, 'utf8');
+            filesContentMap.set(targetPath, content);
+            originalContentsMap.set(targetPath, content);
+          } catch (err) {
+            console.error(`Failed to read target file ${targetPath} directly:`, err);
+          }
+        }
+      }
+
       // Handle delete action
       if (file.action === 'delete') {
         const originalContent = originalContentsMap.get(targetPath) || '';
@@ -1715,14 +1826,14 @@ router.post('/generate', async (req: Request, res: Response): Promise<any> => {
           let newCode = '';
 
           if (change.type !== 'delete') {
-            const plannedNewCode = typeof change.newCode === 'string' ? change.newCode.trim() : '';
-            if (shouldSkipForLLM(activePath, fileContent)) {
-              console.log(`⏭️ Skipping LLM execution for ${activePath} (data/style/large file) - using planned new code`);
+            const plannedNewCode = typeof change.newCode === 'string' ? trimBlankLines(change.newCode) : '';
+            if (shouldSkipForLLM(activePath, '')) {
+              console.log(`⏭️ Skipping LLM execution for ${activePath} (data/style file) - using planned new code`);
               newCode = plannedNewCode;
             } else if ((change.type === 'insert_before' || change.type === 'insert_after') && plannedNewCode) {
               newCode = plannedNewCode;
               if (change.currentCode && newCode.includes(change.currentCode)) {
-                newCode = newCode.replace(change.currentCode, '').trim();
+                newCode = trimBlankLines(newCode.replace(change.currentCode, ''));
               }
             } else {
               // Fix 3: Send only the target function + 5 lines context, not the full file
@@ -1772,7 +1883,7 @@ No explanation. No markdown. No code fences. Raw code only.`;
 Current code: ${change.currentCode}`;
 
               let generated = await askLLM(systemPrompt, userPrompt, false, 0.1);
-              let cleaned = generated.trim();
+              let cleaned = trimBlankLines(generated);
               if (cleaned.startsWith('```')) {
                 const lines = cleaned.split('\n');
                 if (lines[0].startsWith('```')) {
@@ -1787,7 +1898,7 @@ Current code: ${change.currentCode}`;
             }
           }
 
-          const changeToApply = { ...change, newCode };
+          const changeToApply = { ...change, newCode, filePath: activePath };
           modifiedFileContent = await applySurgicalChange(fileContent, changeToApply);
         }
 
@@ -2038,6 +2149,24 @@ router.post('/execute', async (req: Request, res: Response): Promise<any> => {
 
     console.log('Execute successful. Rollback ID registered:', rollbackId);
 
+    if (req.userId) {
+      try {
+        db.prepare(`
+          INSERT INTO act_history (user_id, repo_url, request, files_changed, diff)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(
+          req.userId,
+          repoId,
+          req.body.userRequest || 'Act Mode Code Modification',
+          JSON.stringify(filesWritten),
+          JSON.stringify(diffs)
+        );
+        console.log(`[DB] Saved act history for user ${req.userId}`);
+      } catch (dbErr) {
+        console.error('[DB] Failed to save act history:', dbErr);
+      }
+    }
+
     return res.json({
       success: true,
       rollbackId,
@@ -2077,6 +2206,24 @@ router.post('/rollback', async (req: Request, res: Response): Promise<any> => {
     }
 
     rollbackStore.delete(rollbackId);
+
+    if (req.userId) {
+      try {
+        db.prepare(`
+          UPDATE act_history
+          SET rolled_back = 1
+          WHERE id = (
+            SELECT id FROM act_history
+            WHERE user_id = ?
+            ORDER BY created_at DESC
+            LIMIT 1
+          )
+        `).run(req.userId);
+        console.log(`[DB] Marked latest act history as rolled back for user ${req.userId}`);
+      } catch (dbErr) {
+        console.error('[DB] Failed to update rollback status:', dbErr);
+      }
+    }
 
     res.json({ success: true, message: 'All changes successfully rolled back' });
   } catch (error: any) {

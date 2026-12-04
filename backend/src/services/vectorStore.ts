@@ -31,6 +31,8 @@ export function chunkText(text: string, filePath: string, maxChunkSize: number =
     
     const finalChunk = `File: ${filePath}\n\n${chunk}`;
     chunks.push(finalChunk);
+    // Stop at the end of the file, or the overlap gets re-read one character at a time
+    if (i + chunk.length >= text.length) break;
     const advance = Math.max(1, chunk.length - overlap);
     i += advance;
   }

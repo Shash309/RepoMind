@@ -1,10 +1,12 @@
 import { Router, Request, Response } from 'express';
 import { cloneRepo, getRepoFiles } from '../services/github';
 import { VectorStore, chunkText, generateEmbeddingsBatch, generateEmbedding } from '../services/vectorStore';
-import { getCachedEmbeddings, cacheEmbeddings, insertDocument } from '../services/db';
+import { db, getCachedEmbeddings, cacheEmbeddings, insertDocument } from '../services/db';
 import { FileNode } from '../types';
 import path from 'path';
 import crypto from 'crypto';
+import { llmCache } from './act';
+import { getRepoName } from '../utils/repoName';
 
 const router = Router();
 
@@ -47,7 +49,7 @@ function buildFileTree(files: { path: string }[]): FileNode[] {
   return root.children || [];
 }
 
-async function processRepo(jobId: string, url: string) {
+async function processRepo(jobId: string, url: string, userId?: string) {
   try {
     // 1. Cloning
     jobs.set(jobId, { status: 'cloning', step: 'Cloning repository', progress: 10 });
@@ -131,7 +133,7 @@ async function processRepo(jobId: string, url: string) {
       }
     }
 
-    const repoName = url.split('/').pop()?.replace('.git', '') || 'unknown-repo';
+    const repoName = getRepoName(url);
     
     const allPaths = files.map(f => f.path);
     const folderSet = new Set<string>();
@@ -227,6 +229,19 @@ KEY FILES DETECTED:
 
     const fileTree = buildFileTree(files);
 
+    if (userId) {
+      try {
+        db.prepare(`
+          INSERT INTO user_repos (user_id, repo_url, repo_name, last_opened)
+          VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+          ON CONFLICT(user_id, repo_url) DO UPDATE SET last_opened = CURRENT_TIMESTAMP
+        `).run(userId, url, repoName);
+        console.log(`[DB] Saved repo ${repoName} for user ${userId}`);
+      } catch (dbErr) {
+        console.error('[DB] Failed to save user repo:', dbErr);
+      }
+    }
+
     // Done
     jobs.set(jobId, {
       status: 'complete',
@@ -241,7 +256,10 @@ KEY FILES DETECTED:
       status: 'error',
       step: 'Ingestion failed',
       progress: 0,
-      error: error.message || 'Unknown ingestion error'
+      // GitHub answers 401 for repositories that are missing or private
+      error: /HTTP Error: 40[134]/.test(error.message)
+        ? 'Repository not found. Check the URL; only public repositories are supported.'
+        : error.message || 'Unknown ingestion error'
     });
   }
 }
@@ -255,6 +273,12 @@ router.post('/', async (req: Request, res: Response): Promise<any> => {
       return res.status(400).json({ error: 'GitHub URL is required' });
     }
 
+    try {
+      getRepoName(url);
+    } catch (err: any) {
+      return res.status(400).json({ error: err.message });
+    }
+
     const jobId = crypto.randomUUID();
 
     // Initialize status
@@ -264,8 +288,12 @@ router.post('/', async (req: Request, res: Response): Promise<any> => {
       progress: 5,
     });
 
+    // Clear LLM cache when loading new repo
+    llmCache.clear();
+    console.log('LLM cache cleared for new repo');
+
     // Start background worker
-    processRepo(jobId, url).catch(err => {
+    processRepo(jobId, url, req.userId).catch(err => {
       console.error('Job initiation failed:', err);
     });
 
@@ -279,11 +307,16 @@ router.post('/', async (req: Request, res: Response): Promise<any> => {
 
 // GET /api/clone/status/:jobId - Poll status of ingestion
 router.get('/status/:jobId', (req: Request, res: Response): any => {
-  const job = jobs.get(req.params.jobId);
-  if (!job) {
-    return res.status(404).json({ error: 'Job not found' });
+  try {
+    const job = jobs.get(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+    res.json(job);
+  } catch (error: any) {
+    console.error('Clone Status Error:', error);
+    res.status(500).json({ error: error.message || 'Failed to check clone status' });
   }
-  res.json(job);
 });
 
 export default router;

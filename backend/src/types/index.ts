@@ -24,3 +24,12 @@ export interface VectorDocument {
   };
   embedding?: number[];
 }
+
+declare global {
+  namespace Express {
+    interface Request {
+      userId?: string;
+    }
+  }
+}
+

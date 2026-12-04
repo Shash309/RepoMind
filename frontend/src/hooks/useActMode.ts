@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { useAuthFetch } from './useAuthFetch';
+
 
 export type ActModeStatus = 
   | 'idle'
@@ -65,6 +67,7 @@ export interface ModifiedContent {
 }
 
 export function useActMode() {
+  const { safeFetch } = useAuthFetch();
   const [status, setStatus] = useState<ActModeStatus>('idle');
   const [userRequest, setUserRequest] = useState('');
   const [plan, setPlan] = useState<ChangePlan | null>(null);
@@ -92,9 +95,12 @@ export function useActMode() {
     setPlan(null);
     setDiffs([]);
     setModifiedContents([]);
+    // Otherwise Retry on this request would roll back the previous one
+    setRollbackId(null);
+    setTokenUsage(null);
 
     try {
-      const res = await fetch('/api/act/plan', {
+      const data = await safeFetch('/api/act/plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -103,22 +109,6 @@ export function useActMode() {
           forceRefresh: options.forceRefresh || false,
         }),
       });
-
-      if (!res.ok) {
-        const text = await res.text();
-        let parsedErr;
-        try {
-          parsedErr = JSON.parse(text);
-        } catch {
-          // ignore
-        }
-        if (parsedErr && (parsedErr.title || parsedErr.message)) {
-          throw new Error(text);
-        }
-        throw new Error(parsedErr?.error || text || 'Failed to generate plan');
-      }
-
-      const data = await res.json();
       const { _tokenUsage, ...planData } = data;
       if (_tokenUsage) setTokenUsage(_tokenUsage);
       setPlan(planData);
@@ -168,27 +158,11 @@ export function useActMode() {
 
     const apiCall = async () => {
       try {
-        const res = await fetch('/api/act/generate', {
+        const data = await safeFetch('/api/act/generate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ plan, repoId: repoUrl }),
         });
-
-        if (!res.ok) {
-          const text = await res.text();
-          let parsedErr;
-          try {
-            parsedErr = JSON.parse(text);
-          } catch {
-            // ignore
-          }
-          if (parsedErr && (parsedErr.title || parsedErr.message)) {
-            throw new Error(text);
-          }
-          throw new Error(parsedErr?.error || text || 'Generation failed');
-        }
-
-        const data = await res.json();
         isRequestDone = true;
 
         const finalProgress = { ...initialProgress };
@@ -224,28 +198,11 @@ export function useActMode() {
     console.log('Calling /api/act/execute...');
 
     try {
-      const response = await fetch('/api/act/execute', {
+      const result = await safeFetch('/api/act/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repoId: repoUrl, modifiedContents }),
+        body: JSON.stringify({ repoId: repoUrl, modifiedContents, userRequest }),
       });
-
-      console.log('Execute response status:', response.status);
-
-      if (!response.ok) {
-        const text = await response.text();
-        console.error('Execute failed:', text);
-        
-        let parsedErr;
-        try {
-          parsedErr = JSON.parse(text);
-        } catch {
-          // ignore
-        }
-        throw new Error(parsedErr?.error || text || 'Execution failed');
-      }
-
-      const result = await response.json();
       console.log('Execute result:', result);
 
       setRollbackId(result.rollbackId);
@@ -265,17 +222,13 @@ export function useActMode() {
     setError(null);
 
     try {
-      const res = await fetch('/api/act/rollback', {
+      await safeFetch('/api/act/rollback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rollbackId }),
       });
 
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({ error: 'Rollback failed' }));
-        throw new Error(errData.error || 'Rollback failed');
-      }
-
+      setRollbackId(null);
       setStatus('rolled_back');
     } catch (err: any) {
       setError(err.message || 'Rollback failed');

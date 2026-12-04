@@ -8,6 +8,8 @@ import readmeRoutes from './routes/readme';
 import actRoutes from './routes/act';
 import riskRadarRoutes from './routes/riskRadar';
 import pulseRoutes from './routes/pulse';
+import userRoutes from './routes/user';
+import { requireAuth } from './middleware/auth';
 
 const app = express();
 const port = parseInt(process.env.PORT || '3001', 10);
@@ -40,19 +42,42 @@ app.get('/health', (_req, res) => {
   res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-// --- Routes ---
-app.use('/api/clone', cloneRoutes);
-app.use('/api/chat', chatRoutes);
-app.use('/api/file', fileRoutes);
-app.use('/api/generate-readme', readmeRoutes);
-app.use('/api/act', actRoutes);
-app.use('/api/risk-radar', riskRadarRoutes);
-app.use('/api/pulse', pulseRoutes);
+app.get('/api/health', (req, res) => {
+  res.json({ 
+    status: 'ok',
+    port: process.env.PORT || 3001,
+    timestamp: new Date().toISOString(),
+    message: 'RepoMind backend is running'
+  });
+});
 
-// --- Centralized Error Handler ---
-app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  console.error('[Error]', err.message || err);
-  res.status(err.status || 500).json({ error: err.message || 'Internal Server Error' });
+// --- Routes ---
+app.use('/api/user', userRoutes);
+app.use('/api/clone', requireAuth, cloneRoutes);
+app.use('/api/chat', requireAuth, chatRoutes);
+app.use('/api/file', requireAuth, fileRoutes);
+app.use('/api/generate-readme', requireAuth, readmeRoutes);
+app.use('/api/act', requireAuth, actRoutes);
+app.use('/api/risk-radar', requireAuth, riskRadarRoutes);
+app.use('/api/pulse', requireAuth, pulseRoutes);
+
+// Catch 404s
+app.use((req: express.Request, res: express.Response) => {
+  res.status(404).json({ 
+    error: 'Route not found',
+    path: req.path 
+  });
+});
+
+// Global error handler — must have 4 params
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  console.error('Unhandled error:', err);
+  res.status(500).json({ 
+    error: err.message || 'Internal server error',
+    stack: process.env.NODE_ENV === 'development' 
+      ? err.stack 
+      : undefined
+  });
 });
 
 // --- Start ---

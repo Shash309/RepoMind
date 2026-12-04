@@ -3,6 +3,9 @@ import path from 'path';
 import crypto from 'crypto';
 import { askLLM } from '../services/llm';
 import { buildFileIndex, extractStaticDependencies } from '../services/dependencyAnalyzer';
+import { shouldSkipForLLM } from '../utils/fileFilter';
+import { getRepoName } from '../utils/repoName';
+import { packFiles } from '../utils/promptBudget';
 
 const router = Router();
 
@@ -205,7 +208,7 @@ const safeParseJSON = (raw: string | null | undefined): any => {
 // ─── Repo path resolution (same as act.ts) ───────────────────────────────────
 
 function getRepoPath(repoId: string): string {
-  const repoName = repoId.split('/').pop()?.replace('.git', '') || 'unknown-repo';
+  const repoName = getRepoName(repoId);
   // Check backend/.repos first, then root .repos
   const backendPath = path.join(process.cwd(), '.repos', repoName);
   const rootPath = path.join(process.cwd(), '..', '.repos', repoName);
@@ -265,13 +268,15 @@ const buildDependencyMap = async (
       const exps = dep.exports.slice(0, 5).join(', ');
       return `${fp}${imps ? ` | imports: ${imps}` : ''}${exps ? ` | exports: ${exps}` : ''}`;
     })
-    .join('\n');
+    .join('\n')
+    .slice(0, 3000);
 
-  // Build file content snippets (top 2000 chars each, already trimmed)
-  const fileSnippets = Object.entries(fileIndex)
-    .slice(0, 40) // cap at 40 files to avoid token overflow
-    .map(([fp, content]) => `=== ${fp} ===\n${content}`)
-    .join('\n\n');
+  // Target file first, then files that mention the target, then the rest
+  const term = target.name.replace(/\(\)$/, '');
+  const relevance = ([fp, content]: [string, string]) =>
+    fp === target.file ? 2 : content.includes(term) ? 1 : 0;
+  const ranked = Object.entries(fileIndex).sort((a, b) => relevance(b) - relevance(a));
+  const fileSnippets = packFiles(ranked, 11000, 2500, term).block;
 
   const systemPrompt = `You are a senior software engineer performing dependency impact analysis.
 Your job: find every file that will be affected by a code change.
@@ -284,7 +289,7 @@ Primary target: ${target.name}${target.file ? ` in ${target.file}` : ''}
 STATIC DEPENDENCY MAP (imports/exports extracted from code):
 ${staticSummary}
 
-FILE CONTENTS (first 2000 chars of each, imports are at top):
+FILE EXCERPTS (most relevant files first):
 ${fileSnippets}
 
 Analyze ALL files above. Find EVERY file that:
@@ -489,9 +494,22 @@ async function runAnalysis(jobId: string, userRequest: string, repoId: string) {
       stageLabel: 'Identifying change target...',
     });
 
-    const fileIndex = Object.fromEntries(buildFileIndex(repoPath));
+    const fileIndexRaw = Object.fromEntries(buildFileIndex(repoPath, 12000));
+    const fileIndex: Record<string, string> = {};
+    let skippedCount = 0;
+    let keptCount = 0;
+
+    for (const [filePath, content] of Object.entries(fileIndexRaw)) {
+      if (shouldSkipForLLM(filePath, content)) {
+        skippedCount++;
+      } else {
+        fileIndex[filePath] = content;
+        keptCount++;
+      }
+    }
+    console.log(`[RiskRadar] Filtered file index: skipped ${skippedCount} files, keeping ${keptCount} files for LLM`);
+
     const fileCount = Object.keys(fileIndex).length;
-    console.log(`[RiskRadar] ${fileCount} files indexed for analysis`);
 
     if (fileCount === 0) {
       throw new Error(`No files found at repo path: ${repoPath}`);
@@ -598,11 +616,16 @@ router.post('/', async (req: Request, res: Response): Promise<any> => {
 
 // GET /api/risk-radar/status/:jobId — poll job status
 router.get('/status/:jobId', (req: Request, res: Response): any => {
-  const job = jobs.get(req.params.jobId);
-  if (!job) {
-    return res.status(404).json({ error: 'Job not found' });
+  try {
+    const job = jobs.get(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+    res.json(job);
+  } catch (err: any) {
+    console.error('Risk Radar Status Error:', err);
+    res.status(500).json({ error: err.message || 'Failed to check status' });
   }
-  res.json(job);
 });
 
 export default router;
